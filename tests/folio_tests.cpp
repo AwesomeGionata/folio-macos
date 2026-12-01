@@ -6097,6 +6097,189 @@ private slots:
         QCOMPARE(around("notes.txt", "text/plain"), QStringList({"Make Executable", "Copy Git Link", "Copy To"}));
     }
 
+    void fileMenuFromKeyboardActsOnFullSelection()
+    {
+        QTemporaryDir home, plugins;
+        QVERIFY(QDir(home.path()).mkdir("files"));
+        write(home.filePath("files/alpha.txt"), "a");
+        write(home.filePath("files/beta.txt"), "b");
+        write(home.filePath("files/gamma.txt"), "c");
+        Backend backend(home.path());
+        Theme theme(home.filePath("theme"));
+        Places places(home.path());
+        FileOps fileOps;
+        Plugins bundled("en", {plugins.path()}, home.filePath("folio.conf"));
+        Translator translator(home.filePath("language"), home.path());
+        Thumbnails thumbnails(home.filePath("cache"), {home.filePath("none")});
+        qmlRegisterType<FolderModel>("Folio", 1, 0, "FolderModel");
+        QQmlEngine engine;
+        engine.addImageProvider("thumb", new ThumbnailProvider(&thumbnails));
+        engine.rootContext()->setContextProperty("backend", &backend);
+        engine.rootContext()->setContextProperty("chooser", static_cast<QObject *>(nullptr));
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("fileOps", &fileOps);
+        engine.rootContext()->setContextProperty("plugins", &bundled);
+        engine.rootContext()->setContextProperty("translator", &translator);
+        engine.rootContext()->setContextProperty("places", &places);
+        QQmlComponent component(&engine);
+        component.setData(R"(
+            import QtQuick
+            import QtQuick.Controls
+            ApplicationWindow {
+                width: 900; height: 620; visible: true
+                property string viewMode: "list"
+                property real zoom: 1
+                property bool split: false
+                property bool helpVisible: false
+                property var activePane: null
+                function raise() {}
+                function requestActivate() {}
+                FolderPane { id: pane; anchors.fill: parent; focus: true }
+                Component.onCompleted: activePane = pane
+                readonly property var paneItem: pane
+            }
+        )", QUrl::fromLocalFile(sourceFolder() + "/KeyboardMenuSelectionTest.qml"));
+        std::unique_ptr<QObject> root(component.create());
+        QVERIFY2(root, qPrintable(component.errorString()));
+        auto *window = qobject_cast<QQuickWindow *>(root.get());
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+        window->requestActivate();
+        QVERIFY(QTest::qWaitForWindowActive(window));
+        auto *pane = root->property("paneItem").value<QObject *>();
+        QVERIFY(pane);
+        QVERIFY(QMetaObject::invokeMethod(pane, "focusView"));
+
+        backend.navigate(home.filePath("files"));
+        QTRY_COMPARE(backend.folder()->count(), 3);
+        const QString alpha = home.filePath("files/alpha.txt");
+        const QString beta = home.filePath("files/beta.txt");
+        const QString gamma = home.filePath("files/gamma.txt");
+        QTRY_COMPARE(pane->property("current").toMap().value("path").toString(), alpha);
+
+        const auto findMenu = [&]() -> QObject * {
+            for (QObject *child : pane->findChildren<QObject *>())
+                if (child->metaObject()->indexOfProperty("forSelection") >= 0)
+                    return child;
+            return nullptr;
+        };
+
+        // Single-selected item: Alt+Return opens the menu for just that file.
+        QCOMPARE(backend.folder()->selectedCount(), 1);
+        QTest::keyClick(window, Qt::Key_Return, Qt::AltModifier);
+        QObject *menu = nullptr;
+        QTRY_VERIFY((menu = findMenu()) && menu->property("visible").toBool());
+        QCOMPARE(menu->property("forSelection").toBool(), false);
+        QCOMPARE(menu->property("paths").toStringList(), QStringList({alpha}));
+        QVERIFY(QMetaObject::invokeMethod(menu, "close"));
+        QTRY_VERIFY(!menu->property("visible").toBool());
+
+        // Multi-select two files with Shift+Down, then press Alt+Return:
+        // the menu must act on both selected files, not only the current item.
+        QTest::keyClick(window, Qt::Key_Down, Qt::ShiftModifier);
+        QTRY_COMPARE(backend.folder()->selectedCount(), 2);
+        QTest::keyClick(window, Qt::Key_Return, Qt::AltModifier);
+        QTRY_VERIFY(menu->property("visible").toBool());
+        QCOMPARE(menu->property("forSelection").toBool(), true);
+        QCOMPARE(menu->property("paths").toStringList(), QStringList({alpha, beta}));
+        QVERIFY(QMetaObject::invokeMethod(menu, "close"));
+        QTRY_VERIFY(!menu->property("visible").toBool());
+
+        // Extending the selection to a third file is picked up on the next Alt+Return.
+        QTest::keyClick(window, Qt::Key_Down, Qt::ShiftModifier);
+        QTRY_COMPARE(backend.folder()->selectedCount(), 3);
+        QTest::keyClick(window, Qt::Key_Return, Qt::AltModifier);
+        QTRY_VERIFY(menu->property("visible").toBool());
+        QCOMPARE(menu->property("forSelection").toBool(), true);
+        QCOMPARE(menu->property("paths").toStringList(), QStringList({alpha, beta, gamma}));
+        QVERIFY(QMetaObject::invokeMethod(menu, "close"));
+        QTRY_VERIFY(!menu->property("visible").toBool());
+    }
+
+    void fileMenuKeepsItsParentAfterOpeningNearATransientItem()
+    {
+        QTemporaryDir home, pluginsDir;
+        write(home.filePath("alpha.txt"), "a");
+        Plugins plugins("en", {pluginsDir.path()}, home.filePath("folio.conf"));
+        Backend backend(home.path());
+        backend.setPlugins(&plugins);
+        Theme theme(home.filePath("theme"));
+        FileOps fileOps;
+        Places places(home.path());
+        QQmlEngine engine;
+        engine.rootContext()->setContextProperty("backend", &backend);
+        engine.rootContext()->setContextProperty("chooser", static_cast<QObject *>(nullptr));
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("fileOps", &fileOps);
+        engine.rootContext()->setContextProperty("plugins", &plugins);
+        engine.rootContext()->setContextProperty("places", &places);
+        engine.rootContext()->setContextProperty("translator", QVariantMap{{"language", "en"}});
+        QQmlComponent component(&engine);
+        component.setData(R"(
+            import QtQuick
+            Window {
+                width: 800; height: 1000; visible: true
+                Item {
+                    id: menuHost
+                    objectName: "menuHost"
+                    FileMenu { id: menu; objectName: "menu" }
+                }
+                Loader {
+                    id: delegateLoader
+                    active: true
+                    sourceComponent: Item {
+                        objectName: "transientAnchor"
+                        x: 40; y: 60; width: 300; height: 32
+                    }
+                }
+                function openNear(target, folder) { menu.show(target, folder, delegateLoader.item, null) }
+                function openAt(target, folder, x, y) { menu.show(target, folder, null, Qt.point(x, y)) }
+                function destroyAnchor() { delegateLoader.active = false }
+            }
+        )", QUrl::fromLocalFile(sourceFolder() + "/FileMenuParentTest.qml"));
+        std::unique_ptr<QObject> root(component.create());
+        QVERIFY2(root, qPrintable(component.errorString()));
+        auto *window = qobject_cast<QQuickWindow *>(root.get());
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+
+        auto *menuHost = root->findChild<QQuickItem *>("menuHost");
+        auto *menu = root->findChild<QObject *>("menu");
+        QPointer<QQuickItem> anchor = root->findChild<QQuickItem *>("transientAnchor");
+        QVERIFY(menuHost && menu && anchor);
+        QCOMPARE(menu->property("parent").value<QQuickItem *>(), menuHost);
+
+        const QVariantMap target{
+            {"path", home.filePath("alpha.txt")},
+            {"name", "alpha.txt"},
+            {"isDir", false},
+            {"mime", "text/plain"},
+        };
+
+        // Opening near a transient item must not reparent the menu onto it.
+        QVERIFY(QMetaObject::invokeMethod(root.get(), "openNear",
+                                          Q_ARG(QVariant, target), Q_ARG(QVariant, home.path())));
+        QTRY_VERIFY(menu->property("visible").toBool());
+        QCOMPARE(menu->property("parent").value<QQuickItem *>(), menuHost);
+        QCOMPARE(menu->property("x").toReal(), 160.0);
+        QCOMPARE(menu->property("y").toReal(), 76.0);
+        QVERIFY(QMetaObject::invokeMethod(menu, "close"));
+        QTRY_VERIFY(!menu->property("visible").toBool());
+
+        // Destroying the transient anchor leaves the menu's parent intact so a
+        // later right-click open (`at`) still works cleanly.
+        QVERIFY(QMetaObject::invokeMethod(root.get(), "destroyAnchor"));
+        QTRY_VERIFY(anchor.isNull());
+        QCOMPARE(menu->property("parent").value<QQuickItem *>(), menuHost);
+
+        QVERIFY(QMetaObject::invokeMethod(root.get(), "openAt",
+                                          Q_ARG(QVariant, target), Q_ARG(QVariant, home.path()),
+                                          Q_ARG(QVariant, 200.0), Q_ARG(QVariant, 150.0)));
+        QTRY_VERIFY(menu->property("visible").toBool());
+        QCOMPARE(menu->property("parent").value<QQuickItem *>(), menuHost);
+        QCOMPARE(menu->property("x").toReal(), 200.0);
+        QCOMPARE(menu->property("y").toReal(), 150.0);
+        QVERIFY(QMetaObject::invokeMethod(menu, "close"));
+    }
+
     void pluginDetailsAreAskedForOnceAndKept()
     {
         QTemporaryDir folder, files;
