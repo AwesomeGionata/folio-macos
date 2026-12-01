@@ -60,6 +60,7 @@
 #include "mounter.h"
 #include "places.h"
 #include "plugins.h"
+#include "notifications.h"
 #include "previewer.h"
 #include "theme.h"
 #include "thumbnails.h"
@@ -571,6 +572,8 @@ class FolioTests : public QObject {
     Q_OBJECT
     // Where the tests' folders keep their orders, away from the real ones.
     QTemporaryDir settings;
+    // The notifications burning would have shown, newest last.
+    QList<Notifications::Note> notes;
 
 private slots:
     void initTestCase()
@@ -581,6 +584,16 @@ private slots:
         // No test ever reaches the real udisks, which would change real disks.
         fakeDisks({});
         Backend::setSettingsFile(settings.filePath("folio.conf"));
+        // Nor the desktop's notifications: what would be shown is kept.
+        Notifications::setSender([this](const Notifications::Note &note) {
+            notes << note;
+            return uint(notes.size());
+        });
+    }
+
+    void init()
+    {
+        notes.clear();
     }
 
     void dragPicturesKeepTheLatestImage()
@@ -7053,6 +7066,39 @@ private slots:
         QTRY_COMPARE(formatted.count(), 1);
     }
 
+    void notificationClicksReachTheirOwnWindow()
+    {
+        // Each click goes to what sent that notification, and only while
+        // it's still there; one that went away unclicked goes nowhere.
+        QStringList clicked;
+        Notifications *notifications = Notifications::instance();
+        QObject first, third;
+        auto second = std::make_unique<QObject>();
+        notifications->send({"one", {}, false}, &first, [&] { clicked << "one"; });
+        notifications->send({"two", {}, false}, second.get(), [&] { clicked << "two"; });
+        notifications->send({"three", {}, false}, &third, [&] { clicked << "three"; });
+        QCOMPARE(notes.size(), 3);
+        second.reset();
+        notifications->closed(3, 2);
+        notifications->actionInvoked(2, "default");
+        notifications->actionInvoked(3, "default");
+        QVERIFY(clicked.isEmpty());
+        notifications->actionInvoked(1, "default");
+        QCOMPARE(clicked, QStringList{"one"});
+        // Once is all: it's gone after the click.
+        notifications->actionInvoked(1, "default");
+        QCOMPARE(clicked, QStringList{"one"});
+    }
+
+    void notificationBodiesStayAsWritten()
+    {
+        // A desktop that reads markup is sent it escaped; one that doesn't,
+        // the text itself.
+        const QString text = "Tom & Jerry <USB> &amp;";
+        QCOMPARE(Notifications::body(text, true), QString("Tom &amp; Jerry &lt;USB&gt; &amp;amp;"));
+        QCOMPARE(Notifications::body(text, false), text);
+    }
+
     void burningLocksWhatsUnlockedOnTheDrive()
     {
         // An encrypted stick's volume, unlocked, holds the disk even once
@@ -7110,6 +7156,11 @@ private slots:
         QVERIFY(device.readAll() == bytes);
         const QString sdb = sanDisk().block;
         QCOMPARE(fake->calls, (QStringList{"unmount " + sdb + "1", "open " + sdb, "eject " + sdb}));
+        // Folio isn't the app in use here, so the desktop is told too.
+        QCOMPARE(notes.size(), 1);
+        QCOMPARE(notes.first().summary, QString("Burned ubuntu.iso"));
+        QCOMPARE(notes.first().body, QString("SanDisk Ultra is ejected and safe to remove."));
+        QVERIFY(!notes.first().urgent);
     }
 
     void burningCanBeCancelledLeavingPartOfTheImage()
@@ -7153,6 +7204,8 @@ private slots:
         QTRY_COMPARE(notice.count(), 1);
         reader.join();
         QCOMPARE(notice.at(0).at(0).toString(), QString("Stopped burning. SanDisk Ultra now holds only part of ubuntu.iso."));
+        // Stopped here, so there's nothing to tell the desktop.
+        QVERIFY(notes.isEmpty());
         // It stopped after the chunk it was writing, short of the whole.
         QCOMPARE(received.size(), 8 << 20);
         QVERIFY(received == bytes.left(received.size()));
@@ -7202,6 +7255,11 @@ private slots:
         QCOMPARE(fake->calls, (QStringList{"unmount " + sdb + "1", "open " + sdb}));
         QVERIFY(!QFile::exists(fake->device));
         QCOMPARE(notice.count(), 0);
+        // A failure stays on the desktop until it's seen.
+        QCOMPARE(notes.size(), 1);
+        QCOMPARE(notes.first().summary, QString("Couldn't burn ubuntu.iso to SanDisk Ultra"));
+        QCOMPARE(notes.first().body, QString("Permission was refused."));
+        QVERIFY(notes.first().urgent);
     }
 
     void burningSaysWhenTheDriveGoes()
