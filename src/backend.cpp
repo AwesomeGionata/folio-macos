@@ -969,7 +969,14 @@ void Backend::followSelection(const QString &path) {
 }
 
 void Backend::showFolder(const QString &path) {
-    navigate(path);
+    const QString pending = m_pendingSelection;
+    const bool leftBehind = m_leftBehind;
+    m_pendingSelection.clear();
+    m_leftBehind = false;
+    if (!go(path, true)) {
+        m_pendingSelection = pending;
+        m_leftBehind = leftBehind;
+    }
     emit activateRequested();
 }
 
