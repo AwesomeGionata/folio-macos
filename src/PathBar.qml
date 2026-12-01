@@ -17,8 +17,13 @@ Rectangle {
     signal editDone()
 
     function editPath() {
-        pathField.text = backend.typedPath()
-        editing = true
+        searchDelay.stop()
+        if (backend.folder.query.length === 0)
+            searchField.text = ""
+        if (!editing) {
+            pathField.text = backend.typedPath()
+            editing = true
+        }
         pathField.forceActiveFocus()
         pathField.selectAll()
     }
