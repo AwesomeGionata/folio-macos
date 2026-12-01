@@ -672,10 +672,11 @@ void Backend::describe(const QVariantMap &item, bool inTrash) {
             emit detailsChanged();
         });
         names->setFuture(QtConcurrent::run(listing, [path, latest = m_describing, generation] {
-            if (*latest != generation)
+            const auto cancelled = [&] { return *latest != generation; };
+            if (cancelled())
                 return qMakePair(QString(), false);
             bool ok = false;
-            const QString text = Previewer::archiveNames(path, 500, &ok);
+            const QString text = Previewer::archiveNames(path, 500, &ok, cancelled);
             return qMakePair(text, ok);
         }));
     });
@@ -833,6 +834,7 @@ QString Backend::typeName(const QString &mime) {
 }
 
 Backend::~Backend() {
+    *m_describing = 0;
     if (s_working == this)
         s_working = nullptr;
     // The preview follows this window; it closes with it.

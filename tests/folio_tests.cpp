@@ -20,6 +20,7 @@
 #include <QFontDatabase>
 #include <QGuiApplication>
 #include <QImage>
+#include <QImageReader>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -495,7 +496,10 @@ static bool ended(pid_t pid)
     if (::kill(pid, 0) != 0 || !stat.open(QIODevice::ReadOnly))
         return true;
     const QByteArray line = stat.readAll();
-    return line.mid(line.lastIndexOf(')') + 2, 1) == "Z";
+    if (line.isEmpty())
+        return true;
+    const QByteArray state = line.mid(line.lastIndexOf(')') + 2, 1);
+    return state == "Z" || state == "X" || state == "x";
 }
 
 // The plugins that come with Folio, as their checkout has them.
@@ -8530,7 +8534,7 @@ private slots:
             const bool shown = image && QTest::qWaitFor([&] { return image->property("implicitWidth").toInt() > 0; }, 5000);
             return shown ? image->property("implicitWidth").toInt() : -1;
         };
-        QCOMPARE(shownWidth(then), 128);
+        QCOMPARE(shownWidth(then), 64);
 
         // Saved over twice within one second, as an editor's quick saves
         // can be: the spec's whole seconds can't tell them apart.
@@ -8542,9 +8546,9 @@ private slots:
             QVERIFY(saved.setFileTime(when, QFileDevice::FileModificationTime));
         };
         saveAt({32, 64}, second.addMSecs(100));
-        QCOMPARE(shownWidth(second.addMSecs(100)), 64);
+        QCOMPARE(shownWidth(second.addMSecs(100)), 32);
         saveAt({64, 32}, second.addMSecs(600));
-        QCOMPARE(shownWidth(second.addMSecs(600)), 128);
+        QCOMPARE(shownWidth(second.addMSecs(600)), 64);
     }
 
     void thumbnailsReadInstalledThumbnailers()
@@ -8730,6 +8734,80 @@ private slots:
         QVERIFY(qGray(page.pixel(page.width() - 3, page.height() - 3)) > 200);
     }
 
+    void thumbnailsKeepSmallRastersNativeAndRenderSvgsSharp()
+    {
+        QTemporaryDir dir;
+        Thumbnails thumbnails(dir.filePath("cache"), {dir.filePath("none")});
+
+        // A small raster PNG must not be upscaled past its native dimensions.
+        QImage small(32, 16, QImage::Format_RGB32);
+        small.fill(Qt::green);
+        const QString smallPng = dir.filePath("small.png");
+        QVERIFY(small.save(smallPng));
+        const QImage smallThumb = thumbnails.load(smallPng, "image/png", 256);
+        QCOMPARE(smallThumb.size(), QSize(32, 16));
+        QCOMPARE(smallThumb.pixelColor(0, 0), QColor(Qt::green));
+
+        // A large raster PNG is still downscaled to fit the target bucket.
+        QImage large(400, 200, QImage::Format_RGB32);
+        large.fill(Qt::blue);
+        const QString largePng = dir.filePath("large.png");
+        QVERIFY(large.save(largePng));
+        QCOMPARE(thumbnails.load(largePng, "image/png", 128).size(), QSize(128, 64));
+
+        // A small vector SVG still rasterizes crisp at the requested target size.
+        if (QImageReader::supportedImageFormats().contains("svg")) {
+            const QString smallSvg = dir.filePath("icon.svg");
+            write(smallSvg,
+                  "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"12\" viewBox=\"0 0 24 12\">"
+                  "<rect width=\"24\" height=\"12\" fill=\"#ff0000\"/></svg>");
+            const QImage svgThumb = thumbnails.load(smallSvg, "image/svg+xml", 256);
+            QCOMPARE(svgThumb.size(), QSize(256, 128));
+            QCOMPARE(svgThumb.pixelColor(10, 10), QColor(Qt::red));
+        }
+    }
+
+    void thumbnailsPdfPageDoesNotDeadlockOnLargeStderr()
+    {
+        QTemporaryDir dir;
+        QImage frame(48, 64, QImage::Format_RGB32);
+        frame.fill(Qt::darkGreen);
+        const QString framePath = dir.filePath("frame.png");
+        QVERIFY(frame.save(framePath));
+
+        const QString binDir = dir.filePath("bin");
+        QDir().mkpath(binDir);
+        const QString fdsFile = dir.filePath("pdftoppm_fds.txt");
+        const QString fakePdftoppm = binDir + "/pdftoppm";
+        // Verify stdin/stdout/stderr are redirected to /dev/null (avoiding
+        // unbounded buffering or pipe deadlock) and large writes succeed.
+        write(fakePdftoppm,
+              "#!/bin/sh\n"
+              "fd0=$(readlink /proc/$$/fd/0)\n"
+              "fd1=$(readlink /proc/$$/fd/1)\n"
+              "fd2=$(readlink /proc/$$/fd/2)\n"
+              "printf '%s\\n%s\\n%s\\n' \"$fd0\" \"$fd1\" \"$fd2\" > \"" + fdsFile.toUtf8() + "\"\n"
+              "head -c 131072 /dev/zero | tr '\\0' 'e' >&2\n"
+              "head -c 131072 /dev/zero | tr '\\0' 'o'\n"
+              "for out; do :; done\n"
+              "cp \"" + framePath.toUtf8() + "\" \"${out}.png\"\n");
+        QVERIFY(QFile::setPermissions(fakePdftoppm, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
+
+        const QString pdf = dir.filePath("noisy.pdf");
+        write(pdf, "%PDF-1.4\n");
+
+        const auto restorePath = pathAt(binDir + ":" + QString::fromLocal8Bit(qgetenv("PATH")));
+        Thumbnails thumbnails(dir.filePath("cache"), {dir.filePath("none")}, {}, 2000);
+        QElapsedTimer timer;
+        timer.start();
+        const QImage page = thumbnails.load(pdf, "application/pdf", 128);
+        QVERIFY2(timer.elapsed() < 1500, qPrintable(QString("pdftoppm stalled for %1 ms").arg(timer.elapsed())));
+        QCOMPARE(page.size(), QSize(48, 64));
+        QCOMPARE(page.pixelColor(4, 4), QColor(Qt::darkGreen));
+        const QStringList fds = QString::fromUtf8(contents(fdsFile)).split('\n', Qt::SkipEmptyParts);
+        QCOMPARE(fds, QStringList({"/dev/null", "/dev/null", "/dev/null"}));
+    }
+
     void thumbnailsFollowWhatAFileHoldsWhenItsNameSaysNothing()
     {
         // A picture or a PDF whose name gives no type is thumbnailed as what it holds, and a name that gives one is believed.
@@ -8749,9 +8827,9 @@ private slots:
         Thumbnails thumbnails(dir.filePath("cache"), {dir.path()});
         const QString unnamed = "application/octet-stream";
 
-        // Qt's own reader draws the picture at the size asked for; the thumbnailer's frame comes as it was made.
-        QCOMPARE(thumbnails.load(bare, unnamed, 128).size(), QSize(128, 64));
-        QCOMPARE(thumbnails.load(odd, unnamed, 128).size(), QSize(128, 64));
+        // Qt's own reader keeps small raster pictures at their native size; the thumbnailer's frame comes as it was made.
+        QCOMPARE(thumbnails.load(bare, unnamed, 128).size(), QSize(64, 32));
+        QCOMPARE(thumbnails.load(odd, unnamed, 128).size(), QSize(64, 32));
         QCOMPARE(thumbnails.load(dir.filePath("report.download"), unnamed, 128).size(), QSize(40, 20));
         // The name said a type: the file isn't read to doubt it.
         QVERIFY(thumbnails.load(zip, "application/zip", 128).isNull());
@@ -9195,7 +9273,7 @@ private slots:
         picture.fill(Qt::red);
         QVERIFY(picture.save(path));
         Thumbnails thumbnails(home.filePath("cache"), {home.filePath("none")});
-        QCOMPARE(thumbnails.load(path, "image/png", 256).size(), QSize(256, 128));
+        QCOMPARE(thumbnails.load(path, "image/png", 256).size(), QSize(200, 100));
         Theme theme(home.filePath("theme"));
         QQmlEngine engine;
         auto *images = new GatedImages;
@@ -10295,6 +10373,106 @@ private slots:
         Previewer previewer;
         previewer.start(dir.filePath("notes.zip"), false, "name");
         QTRY_COMPARE(previewer.text(), sentence);
+    }
+
+    void archiveNamesCancelsDrainsStderrAndPassesPassphrase()
+    {
+        QTemporaryDir dir;
+        QDir(dir.path()).mkpath("src");
+        write(dir.filePath("src/a.txt"), "hello");
+        const QString tar = dir.filePath("ok.tar");
+        QCOMPARE(QProcess::execute("bsdtar", {"-cf", tar, "-C", dir.filePath("src"), "a.txt"}), 0);
+
+        // Preserve `ok` semantics for valid, invalid, encrypted, and pre-cancelled calls.
+        bool ok = false;
+        QCOMPARE(Previewer::archiveNames(tar, 500, &ok), QString("a.txt"));
+        QVERIFY(ok);
+
+        const QString encZip = dir.filePath("enc.zip");
+        QCOMPARE(QProcess::execute("bsdtar", {"--options", "zip:encryption=aes256", "--passphrase", "secret",
+                                              "-acf", encZip, "-C", dir.filePath("src"), "a.txt"}), 0);
+        ok = false;
+        QCOMPARE(Previewer::archiveNames(encZip, 500, &ok), QString("a.txt"));
+        QVERIFY(ok);
+
+        const QString bad = dir.filePath("bad.zip");
+        write(bad, "not an archive\n");
+        ok = true;
+        QCOMPARE(Previewer::archiveNames(bad, 500, &ok), QString("Couldn't list this archive."));
+        QVERIFY(!ok);
+
+        ok = true;
+        QCOMPARE(Previewer::archiveNames(tar, 500, &ok, [] { return true; }), QString());
+        QVERIFY(!ok);
+
+        // Verify stdin/stderr are redirected to /dev/null (avoiding unbounded
+        // buffering or pipe deadlock), large stderr writes succeed, and
+        // --passphrase is passed so encrypted archives never prompt on /dev/tty.
+        const QString noisyBin = dir.filePath("noisy_bin");
+        QDir().mkpath(noisyBin);
+        const QString argsFile = dir.filePath("bsdtar_args.txt");
+        const QString fdsFile = dir.filePath("bsdtar_fds.txt");
+        const QString noisyTar = noisyBin + "/bsdtar";
+        write(noisyTar,
+              "#!/bin/sh\n"
+              "fd0=$(readlink /proc/$$/fd/0)\n"
+              "fd2=$(readlink /proc/$$/fd/2)\n"
+              "printf '%s\\n%s\\n' \"$fd0\" \"$fd2\" > \"" + fdsFile.toUtf8() + "\"\n"
+              "printf '%s\\n' \"$@\" > \"" + argsFile.toUtf8() + "\"\n"
+              "head -c 131072 /dev/zero | tr '\\0' 'w' >&2\n"
+              "printf 'alpha.txt\\nbeta.txt\\n'\n");
+        QVERIFY(QFile::setPermissions(noisyTar, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
+        {
+            const auto restorePath = pathAt(noisyBin + ":" + QString::fromLocal8Bit(qgetenv("PATH")));
+            QElapsedTimer timer;
+            timer.start();
+            ok = false;
+            const QString listed = Previewer::archiveNames(tar, 500, &ok);
+            QVERIFY2(timer.elapsed() < 2000, qPrintable(QString("bsdtar stalled for %1 ms").arg(timer.elapsed())));
+            QVERIFY(ok);
+            QCOMPARE(listed, QString("alpha.txt\nbeta.txt"));
+            const QStringList args = QString::fromUtf8(contents(argsFile)).split('\n', Qt::SkipEmptyParts);
+            QVERIFY2(args.contains("--passphrase"), qPrintable(args.join(' ')));
+            const QStringList fds = QString::fromUtf8(contents(fdsFile)).split('\n', Qt::SkipEmptyParts);
+            QCOMPARE(fds, QStringList({"/dev/null", "/dev/null"}));
+        }
+
+        // Mid-flight cancellation kills the running bsdtar process promptly.
+        const QString hangBin = dir.filePath("hang_bin");
+        QDir().mkpath(hangBin);
+        const QString pidFile = dir.filePath("bsdtar.pid");
+        const QString hangTar = hangBin + "/bsdtar";
+        write(hangTar,
+              "#!/bin/sh\n"
+              "sleep 300 &\n"
+              "echo $! > \"" + pidFile.toUtf8() + "\"\n"
+              "wait\n");
+        QVERIFY(QFile::setPermissions(hangTar, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
+        {
+            const auto restorePath = pathAt(hangBin + ":" + QString::fromLocal8Bit(qgetenv("PATH")));
+            std::atomic<bool> cancel{false};
+            bool cancelOk = true;
+            QString cancelResult;
+            QElapsedTimer stopTimer;
+            std::thread worker([&] {
+                cancelResult = Previewer::archiveNames(tar, 500, &cancelOk, [&] { return cancel.load(); });
+            });
+            const auto joinWorker = qScopeGuard([&] {
+                cancel.store(true);
+                if (worker.joinable())
+                    worker.join();
+            });
+            QTRY_VERIFY(QFile::exists(pidFile) && !contents(pidFile).trimmed().isEmpty());
+            const int childPid = QString::fromLatin1(contents(pidFile)).trimmed().toInt();
+            QVERIFY(childPid > 0);
+            stopTimer.start();
+            cancel.store(true);
+            worker.join();
+            QVERIFY2(stopTimer.elapsed() < 1500, qPrintable(QString("cancel took %1 ms").arg(stopTimer.elapsed())));
+            QVERIFY(!cancelOk);
+            QVERIFY(cancelResult.isEmpty());
+            QTRY_VERIFY(ended(childPid));
+        }
     }
 
     void previewStepsPastAOnePagePdf()
