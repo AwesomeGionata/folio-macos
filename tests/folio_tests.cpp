@@ -1253,6 +1253,90 @@ private slots:
         QTRY_COMPARE(root->property("selected").toString(), QString("2025"));
     }
 
+    // An unreadable folder's preview column says why it couldn't be read,
+    // wrapped inside the column, rather than claiming "No items" like an empty one.
+    void columnsPreviewShowsErrorForUnreadableFolder()
+    {
+        if (::geteuid() == 0)
+            QSKIP("root can read chmod 000 directories");
+        QTemporaryDir home;
+        QVERIFY(home.isValid());
+        const QString empty = home.filePath("empty");
+        const QString locked = home.filePath("locked");
+        QVERIFY(QDir().mkdir(empty));
+        QVERIFY(QDir().mkdir(locked));
+        write(home.filePath("readme.txt"), "hello");
+        QCOMPARE(::chmod(QFile::encodeName(locked).constData(), 0000), 0);
+        const auto unlock = qScopeGuard([&] {
+            ::chmod(QFile::encodeName(locked).constData(), 0755);
+        });
+
+        Backend backend(home.path());
+        backend.navigate(home.path());
+        Theme theme(home.filePath("theme"));
+        FileOps fileOps;
+        Translator translator(home.filePath("language"), home.path());
+        Thumbnails thumbnails(home.filePath("cache"), {home.filePath("none")});
+        qmlRegisterType<FolderModel>("Folio", 1, 0, "FolderModel");
+        QQmlEngine engine;
+        engine.rootContext()->setContextProperty("backend", &backend);
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("fileOps", &fileOps);
+        engine.rootContext()->setContextProperty("translator", &translator);
+        engine.rootContext()->setContextProperty("plugins", QVariantMap{{"views", QVariantMap{}}});
+        engine.addImageProvider("thumb", new ThumbnailProvider(&thumbnails));
+        QQmlComponent component(&engine);
+        component.setData(R"(
+            import QtQuick
+            Window {
+                width: 900; height: 480; visible: true
+                property alias cursor: folderView.currentIndex
+                FolderColumns { id: folderView; anchors.fill: parent; Component.onCompleted: focusView() }
+            }
+        )", QUrl::fromLocalFile(sourceFolder() + "/ColumnsUnreadableTest.qml"));
+        std::unique_ptr<QObject> root(component.create());
+        QVERIFY2(root, qPrintable(component.errorString()));
+        auto *window = qobject_cast<QQuickWindow *>(root.get());
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+        QTRY_COMPARE(backend.folder()->rowCount(), 3);
+
+        const auto placeholderOf = [](QQuickItem *column) -> QQuickItem * {
+            for (auto *child : column->childItems())
+                if (child->property("text").isValid())
+                    return child;
+            return nullptr;
+        };
+
+        auto *insideModel = window->findChild<FolderModel *>();
+        QVERIFY(insideModel);
+        auto *insideColumn = qobject_cast<QQuickItem *>(insideModel->parent());
+        QVERIFY(insideColumn);
+        QQuickItem *placeholder = placeholderOf(insideColumn);
+        QVERIFY(placeholder);
+
+        // Selecting the unreadable folder shows the permission error wrapped inside the column.
+        root->setProperty("cursor", backend.folder()->indexOf("locked"));
+        const QString expectedError = QObject::tr("You don't have permission to open this folder.");
+        QTRY_VERIFY(insideModel->path() == locked && !insideModel->loading() && insideModel->error() == expectedError);
+        QVERIFY(placeholder->isVisible());
+        QCOMPARE(placeholder->property("text").toString(), expectedError);
+        QVERIFY(placeholder->x() >= 0);
+        QVERIFY(placeholder->x() + placeholder->width() <= insideColumn->width());
+        QVERIFY(placeholder->property("paintedWidth").toReal() <= placeholder->width() + 1);
+
+        // Selecting a file clears the preview column's path and error.
+        root->setProperty("cursor", backend.folder()->indexOf("readme.txt"));
+        QTRY_VERIFY(insideModel->path().isEmpty());
+        QVERIFY(insideModel->error().isEmpty());
+
+        // Selecting a genuinely empty folder still shows "No items".
+        root->setProperty("cursor", backend.folder()->indexOf("empty"));
+        QTRY_VERIFY(insideModel->path() == empty && !insideModel->loading());
+        QVERIFY(insideModel->error().isEmpty());
+        QVERIFY(placeholder->isVisible());
+        QCOMPARE(placeholder->property("text").toString(), QString("No items"));
+    }
+
     // The list's tree: a folder opened in place lists its items under it a
     // level in, read again with the folder when anything changes; closed,
     // they go, with anything opened or selected inside.

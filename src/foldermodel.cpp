@@ -264,6 +264,7 @@ void FolderModel::setPath(const QString &path) {
         ++m_generation;
         *m_latest = m_generation;
         setLoading(false);
+        setError({});
         clearEntries();
         return;
     }
@@ -1101,6 +1102,8 @@ void FolderModel::reload() {
         emit loaded();
         if (error.isEmpty())
             remember();
+        else
+            recentListings().remove(cacheKey());
         countFolders(generation);
     });
     watcher->setFuture(QtConcurrent::run(&FolderModel::listingPool(), [path, showHidden, sort, query, items, filter, expanded, latest, generation, locale] {
