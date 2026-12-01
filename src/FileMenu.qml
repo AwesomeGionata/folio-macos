@@ -124,7 +124,7 @@ FolioMenu {
         onTriggered: fileMenu.emptyTrashRequested()
     }
     FolioMenuItem {
-        shown: fileMenu.forItem
+        shown: fileMenu.forItem && fileMenu.target.mime !== "inode/symlink"
         // Names the app it opens in: "Open with Plain".
         readonly property string app: fileMenu.forItem && !fileMenu.forFolder ? fileOps.defaultAppName(fileMenu.target.mime || "") : ""
         //: %1 is the name of the app the file opens in, like "Plain".

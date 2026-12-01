@@ -11161,6 +11161,219 @@ private slots:
                  qPrintable(QString("openButton bottom %1 exceeds pane height %2").arg(bottomRight.y()).arg(pane->height())));
     }
 
+    void openingBrokenSymlinksAndLoopsReportsTheLinkError()
+    {
+        QTemporaryDir dir;
+        const QString brokenTxt = dir.filePath("broken-symlink.txt");
+        const QString brokenZip = dir.filePath("broken.zip");
+        const QString loopA = dir.filePath("loop-a");
+        const QString loopB = dir.filePath("loop-b");
+        QVERIFY(QFile::link("/nonexistent/path/nowhere.txt", brokenTxt));
+        QVERIFY(QFile::link("/nonexistent/path/nowhere.zip", brokenZip));
+        QVERIFY(QFile::link("loop-b", loopA));
+        QVERIFY(QFile::link("loop-a", loopB));
+
+        FileOps ops;
+        Backend backend(dir.path());
+        backend.setFileOps(&ops);
+
+        // Broken symlink: reports missing target instead of launching a text editor.
+        backend.open(brokenTxt);
+        QCOMPARE(backend.message(), QString("Can't open broken-symlink.txt: the link's target doesn't exist."));
+        QCOMPARE(FileOps::openInDefaultApp(brokenTxt), backend.message());
+        QVERIFY(FileOps::defaultAppFor(brokenTxt).isEmpty());
+        QVERIFY(ops.appsFor(brokenTxt).isEmpty());
+        QVERIFY(!ops.canExtract({brokenZip}));
+
+        // Broken archive symlink: reports missing target instead of extracting.
+        backend.open(brokenZip);
+        QCOMPARE(backend.message(), QString("Can't open broken.zip: the link's target doesn't exist."));
+        QVERIFY(ops.busy().isEmpty());
+
+        // Symlink loop: reports a loop instead of "No app is set up...".
+        backend.open(loopA);
+        QCOMPARE(backend.message(), QString("Can't open loop-a: the link loops back on itself."));
+        QCOMPARE(FileOps::openInDefaultApp(loopA), backend.message());
+        QVERIFY(FileOps::defaultAppFor(loopA).isEmpty());
+        QVERIFY(ops.appsFor(loopA).isEmpty());
+
+        // Even in chooser mode, opening a broken symlink reports the problem instead of picking it.
+        backend.setChoosing(true);
+        QSignalSpy chosen(&backend, &Backend::chosen);
+        backend.open(brokenTxt);
+        QCOMPARE(chosen.count(), 0);
+        QCOMPARE(backend.message(), QString("Can't open broken-symlink.txt: the link's target doesn't exist."));
+
+        // Symlink whose target lies inside an unreadable folder reports permission refused.
+        if (::geteuid() != 0) {
+            const QString secret = dir.filePath("secret");
+            QVERIFY(QDir().mkdir(secret));
+            write(secret + "/note.txt", "top secret");
+            const QString unreadableLink = dir.filePath("unreadable.txt");
+            QVERIFY(QFile::link(secret + "/note.txt", unreadableLink));
+            QCOMPARE(::chmod(QFile::encodeName(secret).constData(), 0000), 0);
+            const auto restorePerms = qScopeGuard([&] { ::chmod(QFile::encodeName(secret).constData(), 0700); });
+            backend.setChoosing(false);
+            backend.open(unreadableLink);
+            QCOMPARE(backend.message(), QString("Can't open unreadable.txt: permission was refused."));
+            QCOMPARE(FileOps::openInDefaultApp(unreadableLink), backend.message());
+            const auto listed = FolderModel::list(dir.path(), false, "name", nullptr);
+            auto it = std::find_if(listed.begin(), listed.end(), [](const auto &e) { return e.name == "unreadable.txt"; });
+            QVERIFY(it != listed.end());
+            QCOMPARE(it->kind, QString("unreadable"));
+            QCOMPARE(it->mime, QString("inode/symlink"));
+            QCOMPARE(it->size, qint64(-1));
+            backend.describe(FolderModel::toMap(*it));
+            QTRY_COMPARE(backend.details().value("kind").toString(), QString("unreadable"));
+            QCOMPARE(backend.details().value("linkTarget").toString(), secret + "/note.txt");
+        }
+    }
+
+    void folderModelAndDetailsIdentifyBrokenSymlinksAndLoops()
+    {
+        QTemporaryDir dir;
+        const QString realTxt = dir.filePath("real.txt");
+        const QString goodLink = dir.filePath("good-link.txt");
+        const QString brokenTxt = dir.filePath("broken-symlink.txt");
+        const QString loopA = dir.filePath("loop-a");
+        const QString loopB = dir.filePath("loop-b");
+        write(realTxt, "hello");
+        QVERIFY(QFile::link(realTxt, goodLink));
+        QVERIFY(QFile::link("/nonexistent/path/nowhere.txt", brokenTxt));
+        QVERIFY(QFile::link("loop-b", loopA));
+        QVERIFY(QFile::link("loop-a", loopB));
+
+        const auto findEntry = [](const QVector<FolderModel::Entry> &entries, const QString &name) {
+            for (const auto &e : entries)
+                if (e.name == name)
+                    return e;
+            return FolderModel::Entry{};
+        };
+
+        const auto entries = FolderModel::list(dir.path(), false, "name", nullptr);
+        const auto good = findEntry(entries, "good-link.txt");
+        const auto broken = findEntry(entries, "broken-symlink.txt");
+        const auto loop = findEntry(entries, "loop-a");
+
+        // Valid symlinks still follow their target normally.
+        QCOMPARE(good.kind, QString("text"));
+        QCOMPARE(good.mime, QString("text/plain"));
+        QCOMPARE(good.size, qint64(5));
+        QCOMPARE(good.extension, QString("TXT"));
+
+        // Broken symlinks and symlink loops are not misclassified as text files
+        // or sized by their link path length.
+        QCOMPARE(broken.kind, QString("broken"));
+        QCOMPARE(broken.mime, QString("inode/symlink"));
+        QCOMPARE(broken.size, qint64(-1));
+        QCOMPARE(broken.extension, QString());
+        QVERIFY(!broken.isDir);
+
+        QCOMPARE(loop.kind, QString("loop"));
+        QCOMPARE(loop.mime, QString("inode/symlink"));
+        QCOMPARE(loop.size, qint64(-1));
+        QCOMPARE(loop.extension, QString());
+        QVERIFY(!loop.isDir);
+
+        // entryFor() and search() classify invalid symlinks the same way as list().
+        const QMimeDatabase mimes;
+        const auto brokenFor = FolderModel::entryFor(QFileInfo(brokenTxt), mimes);
+        QCOMPARE(brokenFor.kind, broken.kind);
+        QCOMPARE(brokenFor.mime, broken.mime);
+        QCOMPARE(brokenFor.size, broken.size);
+        const auto loopFor = FolderModel::entryFor(QFileInfo(loopA), mimes);
+        QCOMPARE(loopFor.kind, loop.kind);
+        QCOMPARE(loopFor.mime, loop.mime);
+        const auto searched = FolderModel::search(dir.path(), "broken", false, "name");
+        QCOMPARE(searched.size(), 1);
+        QCOMPARE(searched.first().kind, QString("broken"));
+        QCOMPARE(searched.first().mime, QString("inode/symlink"));
+
+        // Backend::describe() reports link metadata without blank text or permissions.
+        Backend backend(dir.path());
+        backend.describe(FolderModel::toMap(broken));
+        QTRY_COMPARE(backend.details().value("linkTarget").toString(), QString("/nonexistent/path/nowhere.txt"));
+        QCOMPARE(backend.details().value("kind").toString(), QString("broken"));
+        QCOMPARE(backend.details().value("mime").toString(), QString("inode/symlink"));
+        QVERIFY(!backend.details().contains("permissions"));
+        QVERIFY(!backend.details().contains("text"));
+
+        backend.describe(FolderModel::toMap(loop));
+        QTRY_COMPARE(backend.details().value("linkTarget").toString(), QString("loop-b"));
+        QCOMPARE(backend.details().value("kind").toString(), QString("loop"));
+        QCOMPARE(backend.details().value("mime").toString(), QString("inode/symlink"));
+        QVERIFY(!backend.details().contains("permissions"));
+        QVERIFY(!backend.details().contains("text"));
+
+        // If a broken link's target later appears outside the watched folder,
+        // describing the stale entry refreshes kind, mime, permissions, and text.
+        const QString repairableTarget = dir.filePath("later-target.txt");
+        const QString repairableLink = dir.filePath("repairable.txt");
+        QVERIFY(QFile::link(repairableTarget, repairableLink));
+        const FolderModel::Entry staleBroken = FolderModel::entryFor(QFileInfo(repairableLink), QMimeDatabase());
+        QCOMPARE(staleBroken.kind, QString("broken"));
+        write(repairableTarget, "repaired body");
+        backend.describe(FolderModel::toMap(staleBroken));
+        QTRY_COMPARE(backend.details().value("kind").toString(), QString("text"));
+        QCOMPARE(backend.details().value("mime").toString(), QString("text/plain"));
+        QVERIFY(backend.details().contains("permissions"));
+        QCOMPARE(backend.details().value("text").toString(), QString("repaired body"));
+
+        // PreviewPane shows honest link details with no blank Permissions row,
+        // no text preview frame, and no misleading Open button.
+        Theme theme(dir.filePath("theme"));
+        QQmlEngine engine;
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("translator", QVariantMap{{"language", "en"}, {"dateLocale", ""}});
+        engine.rootContext()->setContextProperty("places", QVariantMap{{"devices", QVariantList()}, {"home", dir.path()}});
+        engine.rootContext()->setContextProperty("backend", &backend);
+        engine.rootContext()->setContextProperty("chooser", static_cast<QObject *>(nullptr));
+        QQmlComponent component(&engine);
+        component.setData("import QtQuick\n"
+                          "PreviewPane {\n"
+                          "    width: 320; height: 640\n"
+                          "    folderPane: QtObject {\n"
+                          "        property var current: ({})\n"
+                          "        property bool inTrash: false\n"
+                          "        property var paneBackend: ({path: ''})\n"
+                          "        property var paneFileOps: QtObject {\n"
+                          "            signal modesChanged(var paths)\n"
+                          "            function appsFor() { return [{ name: 'Neovim', id: 'nvim', isDefault: true }, { name: 'Plain', id: 'plain', isDefault: false }] }\n"
+                          "            function defaultAppName() { return 'Neovim' }\n"
+                          "        }\n"
+                          "    }\n"
+                          "    function all(item) { return Array.from(item.children).reduce((found, child) => found.concat(all(child)), [item]) }\n"
+                          "    function said() { return all(this).filter(item => item.text !== undefined && item.visible).map(item => item.text).join('\\n') }\n"
+                          "}\n",
+                          QUrl::fromLocalFile(sourceFolder() + "/PreviewPaneBrokenLinkTest.qml"));
+        std::unique_ptr<QObject> pane(component.create());
+        QVERIFY2(pane, qPrintable(component.errorString()));
+        const auto said = [&] {
+            QVariant result;
+            QMetaObject::invokeMethod(pane.get(), "said", Q_RETURN_ARG(QVariant, result));
+            return result.toString();
+        };
+
+        pane->property("folderPane").value<QObject *>()->setProperty("current", FolderModel::toMap(broken));
+        QTRY_VERIFY2(said().contains("/nonexistent/path/nowhere.txt"), qPrintable(said()));
+        QVERIFY2(said().contains("Broken link"), qPrintable(said()));
+        QVERIFY2(said().contains("Target"), qPrintable(said()));
+        QVERIFY2(!said().contains("Plain text"), qPrintable(said()));
+        QVERIFY2(!said().contains("29 B"), qPrintable(said()));
+        QVERIFY2(!said().contains("Permissions"), qPrintable(said()));
+        QVERIFY2(!said().contains("Open with"), qPrintable(said()));
+        QVERIFY2(!said().contains("Neovim"), qPrintable(said()));
+        QVERIFY(!pane->property("listed").toBool());
+
+        pane->property("folderPane").value<QObject *>()->setProperty("current", FolderModel::toMap(loop));
+        QTRY_VERIFY2(said().contains("loop-b"), qPrintable(said()));
+        QVERIFY2(said().contains("Link loop"), qPrintable(said()));
+        QVERIFY2(said().contains("Target"), qPrintable(said()));
+        QVERIFY2(!said().contains("Permissions"), qPrintable(said()));
+        QVERIFY2(!said().contains("Open with"), qPrintable(said()));
+        QVERIFY(!pane->property("listed").toBool());
+    }
+
 private:
     // Packs `items`, from `folder`, into `archive`, its kind from its name.
     static void pack(const QString &archive, const QString &folder, const QStringList &items)
