@@ -47,20 +47,37 @@ FolioDialog {
     FolioCheckBox {
         id: forAll
         visible: dialog.others > 0
+        Layout.fillWidth: true
         text: qsTr("Do this for the other %Ln clashes", "", dialog.others)
     }
 
-    RowLayout {
+    Flow {
+        id: actions
+        Layout.fillWidth: true
+        readonly property real singleLineWidth: {
+            let total = 0, shown = 0
+            for (let i = 0; i < children.length; ++i) {
+                const child = children[i]
+                if (child.visible && child.implicitWidth > 0) {
+                    total += child.implicitWidth
+                    shown++
+                }
+            }
+            return shown > 0 ? total + (shown - 1) * spacing : 0
+        }
         Layout.alignment: Qt.AlignRight
+        Layout.maximumWidth: Math.ceil(singleLineWidth)
         spacing: 10
         PlainButton {
             id: replace
+            width: Math.min(implicitWidth, actions.width)
             text: dialog.merge ? qsTr("Merge") : qsTr("Replace")
             onClicked: dialog.answer("replace")
             KeyNavigation.right: skip
         }
         PlainButton {
             id: skip
+            width: Math.min(implicitWidth, actions.width)
             text: qsTr("Skip")
             onClicked: dialog.answer("skip")
             KeyNavigation.left: replace
@@ -68,6 +85,7 @@ FolioDialog {
         }
         PlainButton {
             id: keepBoth
+            width: Math.min(implicitWidth, actions.width)
             text: qsTr("Keep Both")
             primary: true
             onClicked: dialog.answer("both")

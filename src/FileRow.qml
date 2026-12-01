@@ -45,11 +45,17 @@ Item {
 
     implicitHeight: Math.round(32 * zoom * theme.textScale)
 
+    readonly property int metaWidth: Math.round(96 * theme.textScale)
+    readonly property int leadingInset: row.tree ? 4 + row.depth * (Math.round(row.picture / 2) + 10) : 14
+    readonly property int leadingWidth: leadingInset + (row.tree ? Math.round(18 * theme.textScale) + 4 : 0) + row.picture + 12
+    readonly property int minWidthForSize: leadingWidth + 120 + (12 + metaWidth) + 14
+    readonly property int minWidthForDate: minWidthForSize + (24 + metaWidth)
+
     // The name always gets room: in a narrow window the date goes first,
     // then the size. (The icon says what kind a file is; there's no column
     // for it.)
-    readonly property bool showDate: detailed && width >= 480
-    readonly property bool showSize: detailed && width >= 380
+    readonly property bool showDate: detailed && width >= Math.max(Math.round(480 * theme.textScale), minWidthForDate)
+    readonly property bool showSize: detailed && width >= Math.max(Math.round(380 * theme.textScale), minWidthForSize)
 
     readonly property string glyph: Format.itemGlyph(row)
 
@@ -87,7 +93,7 @@ Item {
         anchors.fill: parent
         // Each level is indented by half a picture and 10, which keeps an
         // open folder's arrows under its picture at any size.
-        anchors.leftMargin: row.tree ? 4 + row.depth * (Math.round(row.picture / 2) + 10) : 14
+        anchors.leftMargin: row.leadingInset
         anchors.rightMargin: 14
         spacing: 12
 
@@ -171,7 +177,7 @@ Item {
         // size doesn't push them into the name.
         FolioText {
             visible: row.showSize
-            Layout.preferredWidth: Math.round(96 * theme.textScale)
+            Layout.preferredWidth: row.metaWidth
             horizontalAlignment: Text.AlignRight
             text: {
                 translator.language // Re-read when the language (and so the default locale) changes.
@@ -183,7 +189,7 @@ Item {
         }
         FolioText {
             visible: row.showDate
-            Layout.preferredWidth: Math.round(96 * theme.textScale)
+            Layout.preferredWidth: row.metaWidth
             Layout.leftMargin: 12
             horizontalAlignment: Text.AlignLeft
             text: Format.when(row.modified, translator.dateLocale)

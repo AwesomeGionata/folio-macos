@@ -91,11 +91,28 @@ FolioDialog {
     FolioCheckBox {
         id: rememberBox
         visible: !prompt.question && prompt.mounter.canRemember
+        Layout.fillWidth: true
         text: qsTr("Remember the password in the keyring")
     }
 
-    RowLayout {
+    Flow {
+        id: actions
+        Layout.fillWidth: true
+        // Right-aligned while every visible button fits on one line; wraps onto
+        // a second line in narrow panes rather than spilling past the card edge.
+        readonly property real singleLineWidth: {
+            let total = 0, shown = 0
+            for (let i = 0; i < children.length; ++i) {
+                const child = children[i]
+                if (child.visible && child.implicitWidth > 0) {
+                    total += child.implicitWidth
+                    shown++
+                }
+            }
+            return shown > 0 ? total + (shown - 1) * spacing : 0
+        }
         Layout.alignment: Qt.AlignRight
+        Layout.maximumWidth: Math.ceil(singleLineWidth)
         spacing: 10
 
         // A question's own answers, none of them the default: going ahead
@@ -105,22 +122,26 @@ FolioDialog {
             PlainButton {
                 required property string modelData
                 required property int index
+                width: Math.min(implicitWidth, actions.width)
                 text: modelData
                 onClicked: prompt.mounter.choose(index)
             }
         }
         PlainButton {
             visible: !prompt.question
+            width: Math.min(implicitWidth, actions.width)
             text: qsTr("Cancel")
             onClicked: prompt.mounter.cancel()
         }
         PlainButton {
             visible: !prompt.question && prompt.mounter.guestAllowed
+            width: Math.min(implicitWidth, actions.width)
             text: qsTr("Connect as Guest")
             onClicked: prompt.mounter.connectAsGuest()
         }
         PlainButton {
             visible: !prompt.question
+            width: Math.min(implicitWidth, actions.width)
             text: qsTr("Connect")
             primary: true
             onClicked: prompt.submit()

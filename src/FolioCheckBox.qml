@@ -15,8 +15,8 @@ AbstractButton {
     contentItem: RowLayout {
         spacing: 10
         Rectangle {
-            implicitWidth: 18
-            implicitHeight: 18
+            implicitWidth: Math.round(18 * theme.textScale)
+            implicitHeight: Math.round(18 * theme.textScale)
             radius: Math.min(3, theme.radius)
             color: box.checked ? theme.accent : "transparent"
             border.width: box.checked ? 0 : 1
@@ -31,6 +31,9 @@ AbstractButton {
             }
         }
         FolioText {
+            Layout.fillWidth: true
+            horizontalAlignment: Text.AlignLeft
+            wrapMode: Text.Wrap
             text: box.text
             color: box.visualFocus ? theme.brightForeground : theme.foreground
         }
