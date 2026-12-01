@@ -15230,6 +15230,399 @@ private slots:
         QTRY_VERIFY(f.rightPane->property("fileKeys").toBool());
     }
 
+    void extractAllFailedSkipsEmptyPlacementJob()
+    {
+        if (QStandardPaths::findExecutable("bsdtar").isEmpty())
+            QSKIP("Extracting needs bsdtar.");
+        FileOps::forgetHistory();
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        write(dir.filePath("bad1.zip"), QByteArray(128, 'a'));
+        write(dir.filePath("bad2.zip"), QByteArray(128, 'b'));
+
+        FileOps ops;
+        QSignalSpy failed(&ops, &FileOps::failed);
+        QSignalSpy done(&ops, &FileOps::done);
+        bool wasBusy = false;
+        int busyStarts = 0;
+        connect(&ops, &FileOps::busyChanged, &ops, [&] {
+            const bool nowBusy = !ops.busy().isEmpty();
+            if (!wasBusy && nowBusy)
+                ++busyStarts;
+            wasBusy = nowBusy;
+        });
+
+        ops.extract({dir.filePath("bad1.zip"), dir.filePath("bad2.zip")});
+        QVERIFY(failed.wait(5000));
+        QTRY_VERIFY(ops.busy().isEmpty());
+        QCoreApplication::processEvents();
+
+        QCOMPARE(failed.count(), 1);
+        QCOMPARE(done.count(), 0);
+        // Only the unpack job should run; no redundant second placement job.
+        QCOMPARE(busyStarts, 1);
+        QCOMPARE(ops.undoName(), QString());
+        QCOMPARE(everything(dir.path()), QStringList({"bad1.zip", "bad2.zip"}));
+    }
+
+    void pendingNewFolderCancelPreservesUndoOrderAndSettlesLeaks()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+
+        // 1. FIFO cancel of two concurrent pending folders at a full 50-entry
+        // undo stack restores both evicted entries in their original order.
+        FileOps::forgetHistory();
+        FileOps opsA, opsB;
+        QString cur = dir.filePath("c-0.txt");
+        write(cur, "x");
+        for (int i = 1; i <= 50; ++i) {
+            const QString nextName = QString("c-%1.txt").arg(i);
+            QCOMPARE(opsA.rename(cur, nextName), QString());
+            cur = dir.filePath(nextName);
+        }
+        opsA.newFolder(dir.path());
+        opsB.newFolder(dir.path());
+        QCOMPARE(opsA.discardNewFolder(dir.filePath("Untitled Folder")), QString());
+        QCOMPARE(opsB.discardNewFolder(dir.filePath("Untitled Folder 2")), QString());
+        for (int i = 50; i >= 1; --i) {
+            QCOMPARE(opsA.undoName(), QString("Undo Rename"));
+            opsA.undo();
+            QTRY_VERIFY(QFileInfo::exists(dir.filePath(QString("c-%1.txt").arg(i - 1))) && opsA.busy().isEmpty());
+        }
+        QCOMPARE(opsA.undoName(), QString());
+
+        // 2. Cancelling a non-empty pending folder keeps it, settles its
+        // pending state, and does not let another cancel restore savedRedo.
+        FileOps::forgetHistory();
+        write(dir.filePath("r1.txt"), "x");
+        QCOMPARE(opsA.rename(dir.filePath("r1.txt"), "r2.txt"), QString());
+        opsA.undo();
+        QTRY_VERIFY(QFileInfo::exists(dir.filePath("r1.txt")) && opsA.busy().isEmpty());
+
+        opsA.newFolder(dir.path());
+        opsB.newFolder(dir.path());
+        write(dir.filePath("Untitled Folder/keep.txt"), "k");
+        QCOMPARE(opsA.discardNewFolder(dir.filePath("Untitled Folder")), QString());
+        QVERIFY(QFileInfo(dir.filePath("Untitled Folder/keep.txt")).exists());
+        QCOMPARE(opsB.discardNewFolder(dir.filePath("Untitled Folder 2")), QString());
+        QVERIFY(!QFileInfo::exists(dir.filePath("Untitled Folder 2")));
+
+        QSignalSpy notice(&opsA, &FileOps::notice);
+        opsA.redo();
+        QCOMPARE(notice.count(), 1);
+        QVERIFY(QFileInfo::exists(dir.filePath("r1.txt")));
+        QVERIFY(!QFileInfo::exists(dir.filePath("r2.txt")));
+
+        // 3. Cancelling a pending folder that was already removed externally
+        // drops its bogus MakingFolder undo entry and restores savedRedo.
+        FileOps::forgetHistory();
+        QVERIFY(QDir(dir.filePath("Untitled Folder")).removeRecursively());
+        QCOMPARE(opsA.rename(dir.filePath("r1.txt"), "r2.txt"), QString());
+        opsA.undo();
+        QTRY_VERIFY(QFileInfo::exists(dir.filePath("r1.txt")) && opsA.busy().isEmpty());
+
+        opsA.newFolder(dir.path());
+        QVERIFY(QDir().rmdir(dir.filePath("Untitled Folder")));
+        QCOMPARE(opsA.discardNewFolder(dir.filePath("Untitled Folder")), QString());
+        QCOMPARE(opsA.undoName(), QString());
+        opsA.redo();
+        QTRY_VERIFY(QFileInfo::exists(dir.filePath("r2.txt")) && opsA.busy().isEmpty());
+
+        // 4. Destroying a FileOps settles its abandoned pending folder so
+        // savedRedo is not leaked to another pane's cancel.
+        FileOps::forgetHistory();
+        QCOMPARE(opsA.rename(dir.filePath("r2.txt"), "r3.txt"), QString());
+        opsA.undo();
+        QTRY_VERIFY(QFileInfo::exists(dir.filePath("r2.txt")) && opsA.busy().isEmpty());
+
+        {
+            FileOps transient;
+            transient.newFolder(dir.path());
+            QVERIFY(QFileInfo(dir.filePath("Untitled Folder")).isDir());
+            opsB.newFolder(dir.path());
+            QVERIFY(QFileInfo(dir.filePath("Untitled Folder 2")).isDir());
+        }
+        QCOMPARE(opsB.discardNewFolder(dir.filePath("Untitled Folder 2")), QString());
+        QVERIFY(!QFileInfo::exists(dir.filePath("Untitled Folder 2")));
+        notice.clear();
+        opsA.redo();
+        QCOMPARE(notice.count(), 1);
+        QVERIFY(QFileInfo::exists(dir.filePath("r2.txt")));
+        QVERIFY(!QFileInfo::exists(dir.filePath("r3.txt")));
+
+        // 5. Evicting an older MakingFolder with the same path matches by
+        // history ID, not path, so a newer pending folder keeps its state.
+        FileOps::forgetHistory();
+        QTemporaryDir reuse;
+        QVERIFY(reuse.isValid());
+        opsA.newFolder(reuse.path());
+        QVERIFY(QDir().rmdir(reuse.filePath("Untitled Folder")));
+        QString seq = reuse.filePath("f-0.txt");
+        write(seq, "x");
+        for (int i = 1; i <= 49; ++i) {
+            const QString nextName = QString("f-%1.txt").arg(i);
+            QCOMPARE(opsA.rename(seq, nextName), QString());
+            seq = reuse.filePath(nextName);
+        }
+        opsA.undo();
+        QTRY_VERIFY(QFileInfo::exists(reuse.filePath("f-48.txt")) && opsA.busy().isEmpty());
+
+        opsA.newFolder(reuse.path()); // Reuses "Untitled Folder" with a new history ID.
+        opsB.newFolder(reuse.path()); // Evicts the old externally-deleted "Untitled Folder".
+        QCOMPARE(opsA.discardNewFolder(reuse.filePath("Untitled Folder")), QString());
+        QCOMPARE(opsB.discardNewFolder(reuse.filePath("Untitled Folder 2")), QString());
+        opsA.redo();
+        QTRY_VERIFY(QFileInfo::exists(reuse.filePath("f-49.txt")) && opsA.busy().isEmpty());
+
+        // 6. When a pending folder ages out of the 50-entry undo history, it
+        // is kept on disk and clears savedRedo so cancelling later pending
+        // folders cannot resurrect the old redo branch.
+        FileOps::forgetHistory();
+        QTemporaryDir age;
+        QVERIFY(age.isValid());
+        write(age.filePath("x1.txt"), "x");
+        QCOMPARE(opsA.rename(age.filePath("x1.txt"), "x2.txt"), QString());
+        opsA.undo();
+        QTRY_VERIFY(QFileInfo::exists(age.filePath("x1.txt")) && opsA.busy().isEmpty());
+        for (int i = 0; i < 51; ++i)
+            opsA.newFolder(age.path());
+        for (int i = 2; i <= 51; ++i)
+            QCOMPARE(opsA.discardNewFolder(age.filePath(QString("Untitled Folder %1").arg(i))), QString());
+        QVERIFY(QFileInfo(age.filePath("Untitled Folder")).isDir());
+        notice.clear();
+        opsA.redo();
+        QCOMPARE(notice.count(), 1);
+        QVERIFY(QFileInfo::exists(age.filePath("x1.txt")));
+        QVERIFY(!QFileInfo::exists(age.filePath("x2.txt")));
+
+        // 7. If the parent directory loses search permission (EACCES),
+        // discardNewFolder preserves the MakingFolder undo entry rather than
+        // misclassifying the unreadable path as externally deleted.
+        if (::geteuid() != 0) {
+            FileOps::forgetHistory();
+            QTemporaryDir locked;
+            QVERIFY(locked.isValid());
+            const QByteArray lockedPath = QFile::encodeName(locked.path());
+            auto restorePerms = qScopeGuard([lockedPath] { ::chmod(lockedPath.constData(), 0700); });
+            opsA.newFolder(locked.path());
+            QCOMPARE(opsA.undoName(), QString("Undo New Folder"));
+            QCOMPARE(::chmod(lockedPath.constData(), 0600), 0);
+            QCOMPARE(opsA.discardNewFolder(locked.filePath("Untitled Folder")), QString());
+            QCOMPARE(::chmod(lockedPath.constData(), 0700), 0);
+            QVERIFY(QFileInfo(locked.filePath("Untitled Folder")).isDir());
+            QCOMPARE(opsA.undoName(), QString("Undo New Folder"));
+        }
+
+        // 8. When two panes created folders at the same path (after an
+        // external move), cancelling resolves the matching entry and keeps
+        // searching past a newer mismatched entry without settling the wrong
+        // pane's pending record.
+        FileOps::forgetHistory();
+        QTemporaryDir samePath;
+        QVERIFY(samePath.isValid());
+        write(samePath.filePath("p1.txt"), "x");
+        QCOMPARE(opsA.rename(samePath.filePath("p1.txt"), "p2.txt"), QString());
+        opsA.undo();
+        QTRY_VERIFY(QFileInfo::exists(samePath.filePath("p1.txt")) && opsA.busy().isEmpty());
+
+        opsA.newFolder(samePath.path());
+        QVERIFY(QFile::rename(samePath.filePath("Untitled Folder"), samePath.filePath("saved")));
+        opsB.newFolder(samePath.path());
+        QVERIFY(QDir().rmdir(samePath.filePath("Untitled Folder")));
+        QVERIFY(QFile::rename(samePath.filePath("saved"), samePath.filePath("Untitled Folder")));
+
+        // opsA owns the older inode currently at "Untitled Folder"; cancelling
+        // removes it and drops opsA's entry without settling opsB's record.
+        QCOMPARE(opsA.discardNewFolder(samePath.filePath("Untitled Folder")), QString());
+        QVERIFY(!QFileInfo::exists(samePath.filePath("Untitled Folder")));
+        // Cancelling opsB now finds its entry gone (ENOENT), drops it, and
+        // restores savedRedo since both pending folders were cancelled.
+        QCOMPARE(opsB.discardNewFolder(samePath.filePath("Untitled Folder")), QString());
+        opsA.redo();
+        QTRY_VERIFY(QFileInfo::exists(samePath.filePath("p2.txt")) && opsA.busy().isEmpty());
+
+        // Even with no owned pending record (e.g. another op cleared
+        // s_pending), scanning past a newer mismatched entry still finds and
+        // removes the older entry whose inode matches.
+        FileOps::forgetHistory();
+        opsA.newFolder(samePath.path());
+        QVERIFY(QFile::rename(samePath.filePath("Untitled Folder"), samePath.filePath("saved")));
+        opsB.newFolder(samePath.path());
+        QVERIFY(QDir().rmdir(samePath.filePath("Untitled Folder")));
+        QVERIFY(QFile::rename(samePath.filePath("saved"), samePath.filePath("Untitled Folder")));
+        QCOMPARE(opsA.rename(samePath.filePath("p2.txt"), "p3.txt"), QString()); // clears s_pending
+        QCOMPARE(opsA.discardNewFolder(samePath.filePath("Untitled Folder")), QString());
+        QVERIFY(!QFileInfo::exists(samePath.filePath("Untitled Folder")));
+
+        // 9. If another pane renames the freshly created folder while the
+        // naming dialog is open, cancelling must preserve both the Renaming
+        // and MakingFolder undo entries instead of pruning MakingFolder.
+        FileOps::forgetHistory();
+        opsA.newFolder(samePath.path());
+        QCOMPARE(opsB.rename(samePath.filePath("Untitled Folder"), "renamed-elsewhere"), QString());
+        QCOMPARE(opsA.discardNewFolder(samePath.filePath("Untitled Folder")), QString());
+        QCOMPARE(opsA.undoName(), QString("Undo Rename"));
+        opsA.undo();
+        QTRY_VERIFY(QFileInfo(samePath.filePath("Untitled Folder")).isDir() && opsA.busy().isEmpty());
+        QCOMPARE(opsA.undoName(), QString("Undo New Folder"));
+    }
+
+    void backendDestructionCancelsQueuedPluginDescribe()
+    {
+        QTemporaryDir folder, files;
+        QVERIFY(folder.isValid() && files.isValid());
+        const QString file = files.filePath("note.txt");
+        write(file, "hello");
+        writePlugin(folder.path(), "notes", R"({"folio": 1, "details": {"command": ["./describe"]}})",
+                    {{"describe", "#!/bin/sh\necho \"$1\" >> asked\necho '[[\"Seen\", \"yes\"]]'\n"}});
+
+        Plugins plugins("en", {folder.path()}, files.filePath("folio.conf"));
+        QSignalSpy ready(&plugins, &Plugins::detailsChanged);
+        QVERIFY(ready.wait(5000));
+
+        const QDateTime when = QFileInfo(file).lastModified();
+        auto entered = std::make_shared<QSemaphore>();
+        auto release = std::make_shared<QSemaphore>();
+        auto unblock = qScopeGuard([release] { release->release(); });
+        // Hold the key in m_asking while a Backend queues behind this waiter.
+        QVERIFY(plugins.describe(
+            file, "text/plain", when,
+            [entered, release] {
+                entered->release();
+                release->acquire();
+                return false;
+            },
+            [] {}));
+        QVERIFY(entered->tryAcquire(1, 5000));
+
+        {
+            Backend backend(files.path());
+            backend.setPlugins(&plugins);
+            backend.describe(QVariantMap{{"path", file}, {"kind", "text"}, {"mime", "text/plain"}, {"modified", when}});
+        } // ~Backend() must bump *m_describing so the queued waiter is skipped.
+
+        // A sentinel waiter queued behind the destroyed Backend only has its
+        // `wanted` callback invoked if the Backend waiter was skipped rather
+        // than running the details command.
+        auto sentinelReached = std::make_shared<std::atomic<bool>>(false);
+        QVERIFY(plugins.describe(
+            file, "text/plain", when,
+            [sentinelReached] {
+                sentinelReached->store(true);
+                return false;
+            },
+            [] {}));
+
+        release->release();
+        QTRY_VERIFY(sentinelReached->load());
+        QVERIFY(!QFileInfo::exists(folder.filePath("notes/asked")));
+        QVERIFY(plugins.details(file, when).isEmpty());
+    }
+
+    void pluginsReloadClearsAskingWaitersWithoutLeaking()
+    {
+        QTemporaryDir folder, files;
+        QVERIFY(folder.isValid() && files.isValid());
+        const QString file = files.filePath("doc.txt");
+        write(file, "hello");
+        writePlugin(folder.path(), "notes", R"({"folio": 1, "details": {"command": ["./describe"]}})",
+                    {{"describe", "#!/bin/sh\necho '[[\"Mark\", \"v1\"]]'\n"}});
+
+        Plugins plugins("en", {folder.path()}, files.filePath("folio.conf"));
+        QSignalSpy changed(&plugins, &Plugins::detailsChanged);
+        QVERIFY(changed.wait(5000));
+
+        const QDateTime when = QFileInfo(file).lastModified();
+        auto entered = std::make_shared<QSemaphore>();
+        auto release = std::make_shared<QSemaphore>();
+        auto unblock = qScopeGuard([release] { release->release(); });
+        int staleDone = 0;
+        // First waiter blocks before running; second waiter queues behind it.
+        QVERIFY(plugins.describe(
+            file, "text/plain", when,
+            [entered, release] {
+                entered->release();
+                release->acquire();
+                return false;
+            },
+            [&] { ++staleDone; }));
+        QVERIFY(plugins.describe(
+            file, "text/plain", when, [] { return true; }, [&] { ++staleDone; }));
+        QVERIFY(entered->tryAcquire(1, 5000));
+
+        // Remove the plugin and reload via setLanguage (which does not call
+        // refresh()'s global forgetDetails). The queued waiters must not leak
+        // or block future describe() calls once the plugin returns.
+        QVERIFY(QDir(folder.filePath("notes")).removeRecursively());
+        changed.clear();
+        plugins.setLanguage("da");
+        QVERIFY(changed.wait(5000));
+        release->release();
+        QCoreApplication::processEvents();
+        QCOMPARE(staleDone, 0);
+
+        // Restore the plugin with a new details output and reload again.
+        writePlugin(folder.path(), "notes", R"({"folio": 1, "details": {"command": ["./describe"]}})",
+                    {{"describe", "#!/bin/sh\necho '[[\"Mark\", \"v2\"]]'\n"}});
+        changed.clear();
+        plugins.setLanguage("en");
+        QVERIFY(changed.wait(5000));
+
+        int doneCount = 0;
+        QVERIFY(plugins.describe(
+            file, "text/plain", when, [] { return true; }, [&] { ++doneCount; }));
+        QTRY_COMPARE(doneCount, 1);
+        QCOMPARE(plugins.details(file, when), QVariantList({QVariantList{"Mark", "v2"}}));
+
+        // Changing a plugin's details command on reload drops its stale cache
+        // and serves the new command's answer. Also verify that an obsolete
+        // queued worker whose wanted() still returns true does not launch the
+        // old command once reload bumps the plugin's details generation.
+        const QString marker = files.filePath("old-ran");
+        writePlugin(folder.path(), "notes", R"({"folio": 1, "details": {"command": ["./describe_old"]}})",
+                    {{"describe_old", "#!/bin/sh\necho ran > \"" + marker.toUtf8() + "\"\necho '[[\"Mark\", \"old\"]]'\n"}});
+        changed.clear();
+        plugins.setLanguage("da");
+        QVERIFY(changed.wait(5000));
+        QVERIFY(plugins.details(file, when).isEmpty());
+
+        auto entered2 = std::make_shared<QSemaphore>();
+        auto release2 = std::make_shared<QSemaphore>();
+        auto unblock2 = qScopeGuard([release2] { release2->release(); });
+        auto obsoleteWorkerDone = std::make_shared<std::atomic<bool>>(false);
+        auto onWorkerFinish = std::shared_ptr<void>(nullptr, [obsoleteWorkerDone](void *) {
+            obsoleteWorkerDone->store(true);
+        });
+        QVERIFY(plugins.describe(
+            file, "text/plain", when,
+            [entered2, release2, onWorkerFinish] {
+                entered2->release();
+                release2->acquire();
+                return true; // Same file is still selected, but generation changed.
+            },
+            [&] { ++staleDone; }));
+        onWorkerFinish.reset();
+        QVERIFY(entered2->tryAcquire(1, 5000));
+
+        writePlugin(folder.path(), "notes", R"({"folio": 1, "details": {"command": ["./describe2"]}})",
+                    {{"describe2", "#!/bin/sh\necho '[[\"Mark\", \"v3\"]]'\n"}});
+        changed.clear();
+        plugins.setLanguage("en");
+        QVERIFY(changed.wait(5000));
+        QVERIFY(plugins.details(file, when).isEmpty());
+        release2->release();
+        QTRY_VERIFY(obsoleteWorkerDone->load());
+
+        QVERIFY(plugins.describe(
+            file, "text/plain", when, [] { return true; }, [&] { ++doneCount; }));
+        QTRY_COMPARE(doneCount, 2);
+        QCOMPARE(plugins.details(file, when), QVariantList({QVariantList{"Mark", "v3"}}));
+        QCoreApplication::processEvents();
+        QVERIFY(!QFileInfo::exists(marker));
+        QCOMPARE(staleDone, 0);
+    }
+
     void windowsDestroysPendingAndOpenWindowsOnTeardown()
     {
         QTemporaryDir dir;
