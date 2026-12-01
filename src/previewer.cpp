@@ -297,8 +297,7 @@ void Previewer::relist() {
 }
 
 static bool isInvalidLink(const FolderModel::Entry &entry) {
-    return entry.mime == "inode/symlink" || entry.kind == "broken"
-           || entry.kind == "loop" || entry.kind == "unreadable";
+    return entry.mime == "inode/symlink" || FolderModel::isInvalidLinkKind(entry.kind);
 }
 
 bool Previewer::canPreview(const QString &path) {

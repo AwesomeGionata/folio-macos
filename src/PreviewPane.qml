@@ -462,7 +462,7 @@ Rectangle {
                         FolioMenuItem {
                             required property var modelData
                             text: modelData.name
-                            keys: modelData.isDefault ? "✓" : ""
+                            checked: modelData.isDefault
                             onTriggered: {
                                 pane.folderPane.paneFileOps.setDefaultApp(pane.item.path, modelData.id)
                                 opensWith.picked++

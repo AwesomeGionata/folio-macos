@@ -136,7 +136,7 @@ Item {
                 // A small picture of any file there's one of, as the tiles
                 // have; a text's opening lines would be unreadable this
                 // small, and folders and plugins' items keep their glyph.
-                source: row.isDir || row.kind === "item" || Format.readsAsText(row.kind, row.mime)
+                source: row.isDir || row.kind === "item" || backend.readsAsText(row.kind, row.mime)
                         ? "" : Format.thumb(row.path, row.mime, 128, row.modified)
                 visible: status === Image.Ready
             }
@@ -173,7 +173,10 @@ Item {
             visible: row.showSize
             Layout.preferredWidth: Math.round(96 * theme.textScale)
             horizontalAlignment: Text.AlignRight
-            text: row.kind === "item" ? row.extension : row.isDir ? Format.count(row.itemCount) : Format.size(row.size)
+            text: {
+                translator.language // Re-read when the language (and so the default locale) changes.
+                return row.kind === "item" ? row.extension : row.isDir ? Format.count(row.itemCount) : Format.size(row.size)
+            }
             color: theme.secondaryForeground
             size: 12
             elide: Text.ElideRight

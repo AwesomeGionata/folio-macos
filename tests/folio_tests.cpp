@@ -9301,6 +9301,7 @@ private slots:
             {"size", QFileInfo(path).size()}, {"modified", QFileInfo(path).lastModified()}
         }));
         engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("translator", QVariantMap{{"language", "en"}});
         engine.rootContext()->setContextProperty("previewer", preview.get());
         QQmlComponent component(&engine, QUrl("qrc:/FolioUI/PreviewWindow.qml"));
         std::unique_ptr<QObject> root(component.create());
@@ -10534,9 +10535,11 @@ private slots:
         QVERIFY(QDir(home.path()).mkpath("nightly"));
         const QString folder = home.filePath("nightly");
         Theme theme(home.filePath("theme"));
+        Backend backend(home.path());
         FileOps fileOps;
         QQmlEngine engine;
         engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("backend", &backend);
         engine.rootContext()->setContextProperty("fileOps", &fileOps);
         engine.rootContext()->setContextProperty("translator", QVariantMap{{"language", "en"}});
         const QVariantMap item{{"index", 0}, {"name", "nightly"}, {"path", folder}, {"isDir", true}, {"kind", "folder"},
@@ -10579,9 +10582,11 @@ private slots:
         QVERIFY(frame.save(home.filePath("cache/large/" + Thumbnails::cacheKey(clip))));
 
         Theme theme(home.filePath("theme"));
+        Backend backend(home.path());
         Thumbnails thumbnails(home.filePath("cache"), {home.filePath("none")});
         QQmlEngine engine;
         engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("backend", &backend);
         engine.rootContext()->setContextProperty("translator", QVariantMap{{"language", "en"}});
         engine.addImageProvider("thumb", new ThumbnailProvider(&thumbnails));
         QQmlComponent component(&engine);
@@ -15229,6 +15234,391 @@ private slots:
         QTRY_VERIFY(!f.sidebar->hasActiveFocus());
         QTRY_VERIFY(rightList->hasActiveFocus());
         QTRY_VERIFY(f.rightPane->property("fileKeys").toBool());
+    }
+
+    void previewWindowLiveRetranslatesFormatBindings()
+    {
+        QTemporaryDir dir;
+        QVERIFY(QDir(dir.path()).mkpath("sub"));
+        write(dir.filePath("notes.txt"), QByteArray(1500, 'a'));
+        write(dir.filePath("sub/one.txt"), "1");
+        write(dir.filePath("sub/two.txt"), "2");
+        const QString dangling = dir.filePath("dangling");
+        QCOMPARE(::symlink("/nonexistent/missing", QFile::encodeName(dangling).constData()), 0);
+
+        write(dir.filePath("language"), "en\n");
+        write(dir.filePath("en.json"),
+              R"({"%1 KB": "%1 KB", "%1 · %2": "%1 · %2",
+                  "%Ln items": {"one": "%Ln item", "other": "%Ln items"},
+                  "Folder · %Ln items": {"one": "Folder · %Ln item", "other": "Folder · %Ln items"},
+                  "Broken link": "Broken link"})");
+        write(dir.filePath("fr.json"),
+              R"({"%1 KB": "%1\u00a0Ko", "%1 · %2": "%1 ・ %2",
+                  "%Ln items": {"one": "%Ln élément", "many": "%Ln éléments", "other": "%Ln éléments"},
+                  "Folder · %Ln items": {"one": "Dossier · %Ln élément", "many": "Dossier · %Ln éléments", "other": "Dossier · %Ln éléments"},
+                  "Broken link": "Lien cassé"})");
+
+        const QLocale wasLocale;
+        const Qt::LayoutDirection wasDirection = QGuiApplication::layoutDirection();
+        Translator translator(dir.filePath("language"), dir.path());
+        QCoreApplication::installTranslator(&translator);
+        const auto restore = qScopeGuard([&] {
+            QCoreApplication::removeTranslator(&translator);
+            QLocale::setDefault(wasLocale);
+            QGuiApplication::setLayoutDirection(wasDirection);
+        });
+
+        Theme theme(dir.filePath("theme"));
+        Thumbnails thumbnails(dir.filePath("cache"), {dir.filePath("none")});
+        Previewer previewer;
+        previewer.start(dir.filePath("notes.txt"), false, "name");
+
+        QQmlApplicationEngine engine;
+        QObject::connect(&translator, &Translator::changed, &engine, &QQmlEngine::retranslate);
+        engine.addImageProvider("thumb", new ThumbnailProvider(&thumbnails));
+        engine.rootContext()->setContextProperty("translator", &translator);
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("previewer", &previewer);
+        QStringList problems;
+        QObject::connect(&engine, &QQmlApplicationEngine::warnings, [&](const QList<QQmlError> &warnings) {
+            for (const QQmlError &warning : warnings)
+                problems << warning.toString();
+        });
+        engine.load(QUrl("qrc:/FolioUI/PreviewWindow.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(window);
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+
+        const auto allTexts = [&] {
+            QStringList result;
+            std::function<void(QQuickItem *)> walk = [&](QQuickItem *item) {
+                if (item->isVisible() && item->property("text").isValid()) {
+                    const QString t = item->property("text").toString();
+                    if (!t.isEmpty())
+                        result << t;
+                }
+                for (QQuickItem *child : item->childItems())
+                    walk(child);
+            };
+            walk(window->contentItem());
+            return result;
+        };
+        const auto hasTextContaining = [&](const QString &needle) {
+            for (const QString &t : allTexts())
+                if (t.contains(needle))
+                    return true;
+            return false;
+        };
+        const auto switchLanguage = [&](const QByteArray &code) {
+            const QString tmp = dir.filePath("language.tmp");
+            write(tmp, code + "\n");
+            QCOMPARE(::rename(QFile::encodeName(tmp).constData(),
+                              QFile::encodeName(dir.filePath("language")).constData()), 0);
+            QTRY_COMPARE_WITH_TIMEOUT(translator.language(), QString::fromLatin1(code), 2000);
+        };
+
+        // 1. File summary (Format.summary) retranslates live when language switches.
+        QTRY_VERIFY(hasTextContaining("1.5 KB"));
+        switchLanguage("fr");
+        QTRY_VERIFY(hasTextContaining(QStringLiteral("・ 1,5\u00a0Ko")));
+
+        // 2. Folder view count (Format.count) and header summary retranslate live.
+        switchLanguage("en");
+        previewer.show(dir.filePath("sub"));
+        QTRY_VERIFY(hasTextContaining("Folder · 2 items"));
+        QTRY_VERIFY(allTexts().contains("2 items"));
+        switchLanguage("fr");
+        QTRY_VERIFY(hasTextContaining(QStringLiteral("Dossier · 2 éléments")));
+        QTRY_VERIFY(allTexts().contains(QStringLiteral("2 éléments")));
+
+        // 3. Invalid link view (Format.summary in header and body) retranslates live.
+        switchLanguage("en");
+        previewer.show(dangling);
+        QTRY_COMPARE(allTexts().count("Broken link"), 2);
+        switchLanguage("fr");
+        QTRY_COMPARE(allTexts().count(QStringLiteral("Lien cassé")), 2);
+
+        QVERIFY2(problems.isEmpty(), qPrintable(problems.join('\n')));
+        window->close();
+    }
+
+    void helpOverlayListsHomeEndAndAltD()
+    {
+        QTemporaryDir dir;
+        Theme theme(dir.filePath("theme"));
+        QQmlEngine engine;
+        engine.rootContext()->setContextProperty("theme", &theme);
+        QStringList problems;
+        QObject::connect(&engine, &QQmlEngine::warnings, [&](const QList<QQmlError> &warnings) {
+            for (const QQmlError &warning : warnings)
+                problems << warning.toString();
+        });
+        QQmlComponent component(&engine, QUrl("qrc:/FolioUI/HelpOverlay.qml"));
+        std::unique_ptr<QObject> overlay(component.create());
+        QVERIFY2(overlay, qPrintable(component.errorString()));
+        QVERIFY2(problems.isEmpty(), qPrintable(problems.join('\n')));
+
+        const QVariantList groups = overlay->property("groups").toList();
+        bool foundHomeEnd = false;
+        bool foundAltD = false;
+        for (const QVariant &entry : groups) {
+            const QVariantMap group = entry.toMap();
+            if (group.value("title").toString() != QStringLiteral("Moving around"))
+                continue;
+            for (const QVariant &rowVar : group.value("shortcuts").toList()) {
+                const QVariantList row = rowVar.toList();
+                const QString label = row.value(0).toString();
+                const QVariantList ways = row.value(1).toList();
+                if (label == QStringLiteral("First or last item")) {
+                    const QVariantList expected{QVariantList{"Home"}, QVariantList{"End"}};
+                    QCOMPARE(ways, expected);
+                    foundHomeEnd = true;
+                } else if (label == QStringLiteral("Type a path or a server's address")) {
+                    const QVariantList expected{QVariantList{"Ctrl", "L"}, QVariantList{"Alt", "D"}};
+                    QCOMPARE(ways, expected);
+                    foundAltD = true;
+                }
+            }
+        }
+        QVERIFY(foundHomeEnd);
+        QVERIFY(foundAltD);
+    }
+
+    void folioCheckBoxAndCheckedMenuItemsWorkConsistently()
+    {
+        QTemporaryDir home;
+        auto fake = fakeDisks();
+        Theme theme(home.filePath("theme"));
+        FileOps fileOps;
+        QQmlEngine engine;
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("fileOps", &fileOps);
+        QStringList problems;
+        QObject::connect(&engine, &QQmlEngine::warnings, [&](const QList<QQmlError> &warnings) {
+            for (const QQmlError &warning : warnings)
+                problems << warning.toString();
+        });
+
+        // 1. Shared FolioCheckBox toggles on click, Return, and Enter, showing its check glyph only when checked.
+        QQmlComponent boxComp(&engine);
+        boxComp.setData(R"qml(
+            import QtQuick
+            Window {
+                width: 400; height: 120; visible: true
+                FolioCheckBox {
+                    id: box
+                    objectName: "box"
+                    anchors.centerIn: parent
+                    text: "Remember this choice"
+                }
+            }
+        )qml", QUrl("qrc:/FolioUI/FolioCheckBoxTest.qml"));
+        std::unique_ptr<QObject> boxRoot(boxComp.create());
+        QVERIFY2(boxRoot, qPrintable(boxComp.errorString()));
+        auto *boxWindow = qobject_cast<QQuickWindow *>(boxRoot.get());
+        QVERIFY(boxWindow);
+        QVERIFY(QTest::qWaitForWindowExposed(boxWindow));
+        boxWindow->requestActivate();
+        QVERIFY(QTest::qWaitForWindowFocused(boxWindow));
+        auto *box = boxWindow->findChild<QQuickItem *>("box");
+        QVERIFY(box);
+        QVERIFY(box->property("checkable").toBool());
+        QVERIFY(!box->property("checked").toBool());
+
+        const auto findCheckGlyph = [&]() -> QQuickItem * {
+            for (QQuickItem *child : box->findChildren<QQuickItem *>()) {
+                if (child->property("name").toString() == QStringLiteral("check"))
+                    return child;
+            }
+            return nullptr;
+        };
+        QQuickItem *glyph = findCheckGlyph();
+        QVERIFY(glyph);
+        QVERIFY(!glyph->isVisible());
+
+        box->forceActiveFocus();
+        QTest::keyClick(boxWindow, Qt::Key_Return);
+        QTRY_VERIFY(box->property("checked").toBool());
+        QVERIFY(glyph->isVisible());
+        QTest::keyClick(boxWindow, Qt::Key_Enter);
+        QTRY_VERIFY(!box->property("checked").toBool());
+        QVERIFY(!glyph->isVisible());
+        boxWindow->close();
+
+        // 2. FormatDialog's filesystem menu uses FolioMenuItem.checked (never keys: "✓").
+        QQmlComponent fmtComp(&engine);
+        fmtComp.setData(R"qml(
+            import QtQuick
+            Window {
+                width: 800; height: 600; visible: true
+                FormatDialog { id: dialog; anchors.fill: parent }
+                function openAndInspect() {
+                    dialog.open({ id: "stick", label: "Photos", title: "SanDisk Ultra" })
+                    const findMenu = item => {
+                        for (const child of item.resources) {
+                            if (child && typeof child.itemAt === "function" && child.count > 0)
+                                return child
+                        }
+                        for (const child of item.children) {
+                            const found = findMenu(child)
+                            if (found) return found
+                        }
+                        return null
+                    }
+                    const menu = findMenu(dialog)
+                    const snapshot = () => {
+                        const out = []
+                        for (let i = 0; i < menu.count; ++i) {
+                            const entry = menu.itemAt(i)
+                            out.push({ text: entry.text, checked: entry.checked, keys: entry.keys })
+                        }
+                        return out
+                    }
+                    const before = snapshot()
+                    menu.itemAt(1).triggered()
+                    const after = snapshot()
+                    return { before: before, after: after, choice: dialog.choice }
+                }
+            }
+        )qml", QUrl("qrc:/FolioUI/FormatDialogCheckedTest.qml"));
+        std::unique_ptr<QObject> fmtRoot(fmtComp.create());
+        QVERIFY2(fmtRoot, qPrintable(fmtComp.errorString()));
+        QVariant resultVar;
+        QMetaObject::invokeMethod(fmtRoot.get(), "openAndInspect", Q_RETURN_ARG(QVariant, resultVar));
+        const QVariantMap result = resultVar.toMap();
+        const QVariantList before = result.value("before").toList();
+        const QVariantList after = result.value("after").toList();
+        QVERIFY(before.size() >= 2);
+        QVERIFY(before.at(0).toMap().value("checked").toBool());
+        QVERIFY(!before.at(1).toMap().value("checked").toBool());
+        for (const QVariant &item : before)
+            QCOMPARE(item.toMap().value("keys").toString(), QString());
+        QCOMPARE(result.value("choice").toInt(), 1);
+        QVERIFY(!after.at(0).toMap().value("checked").toBool());
+        QVERIFY(after.at(1).toMap().value("checked").toBool());
+        for (const QVariant &item : after)
+            QCOMPARE(item.toMap().value("keys").toString(), QString());
+
+        // 3. PreviewPane's "Opens with" menu uses FolioMenuItem.checked (never keys: "✓").
+        Backend backend(home.path());
+        Places places(home.path());
+        Thumbnails thumbnails(home.filePath("cache"), {home.filePath("none")});
+        engine.addImageProvider("thumb", new ThumbnailProvider(&thumbnails));
+        engine.rootContext()->setContextProperty("backend", &backend);
+        engine.rootContext()->setContextProperty("places", &places);
+        engine.rootContext()->setContextProperty("chooser", false);
+        engine.rootContext()->setContextProperty("translator", QVariantMap{{"language", "en"}, {"dateLocale", "en_US"}});
+        QQmlComponent paneComp(&engine);
+        paneComp.setData(R"qml(
+            import QtQuick
+            Window {
+                width: 600; height: 600; visible: true
+                QtObject {
+                    id: stubOps
+                    signal modesChanged(var paths)
+                    property var store: ({ pickedId: "app-a" })
+                    function appsFor() {
+                        return [
+                            { id: "app-a", name: "App A", isDefault: store.pickedId === "app-a" },
+                            { id: "app-b", name: "App B", isDefault: store.pickedId === "app-b" }
+                        ]
+                    }
+                    function defaultAppName() { return store.pickedId === "app-a" ? "App A" : "App B" }
+                    function setDefaultApp(path, id) { store.pickedId = id }
+                }
+                QtObject {
+                    id: stubFolderPane
+                    property var current: ({ path: "/tmp/note.txt", name: "note.txt", kind: "text", mime: "text/plain", isDir: false, size: 12 })
+                    property bool inTrash: false
+                    property int currentIndex: 0
+                    property var paneBackend: backend
+                    property var paneFileOps: stubOps
+                }
+                PreviewPane {
+                    id: previewPane
+                    anchors.fill: parent
+                    folderPane: stubFolderPane
+                }
+                function inspectAppsMenu() {
+                    const findMenu = item => {
+                        for (const child of item.resources) {
+                            if (child && typeof child.itemAt === "function" && child.count > 0)
+                                return child
+                        }
+                        for (const child of item.children) {
+                            const found = findMenu(child)
+                            if (found) return found
+                        }
+                        return null
+                    }
+                    const menu = findMenu(previewPane)
+                    const snapshot = () => {
+                        const out = []
+                        for (let i = 0; i < menu.count; ++i) {
+                            const entry = menu.itemAt(i)
+                            out.push({ text: entry.text, checked: entry.checked, keys: entry.keys })
+                        }
+                        return out
+                    }
+                    const before = snapshot()
+                    menu.itemAt(1).triggered()
+                    const after = snapshot()
+                    return { before: before, after: after }
+                }
+            }
+        )qml", QUrl("qrc:/FolioUI/PreviewPaneCheckedTest.qml"));
+        std::unique_ptr<QObject> paneRoot(paneComp.create());
+        QVERIFY2(paneRoot, qPrintable(paneComp.errorString()));
+        QVariant paneResVar;
+        QMetaObject::invokeMethod(paneRoot.get(), "inspectAppsMenu", Q_RETURN_ARG(QVariant, paneResVar));
+        const QVariantMap paneRes = paneResVar.toMap();
+        const QVariantList paneBefore = paneRes.value("before").toList();
+        const QVariantList paneAfter = paneRes.value("after").toList();
+        QCOMPARE(paneBefore.size(), 2);
+        QVERIFY(paneBefore.at(0).toMap().value("checked").toBool());
+        QVERIFY(!paneBefore.at(1).toMap().value("checked").toBool());
+        for (const QVariant &item : paneBefore)
+            QCOMPARE(item.toMap().value("keys").toString(), QString());
+        QCOMPARE(paneAfter.size(), 2);
+        QVERIFY(!paneAfter.at(0).toMap().value("checked").toBool());
+        QVERIFY(paneAfter.at(1).toMap().value("checked").toBool());
+        for (const QVariant &item : paneAfter)
+            QCOMPARE(item.toMap().value("keys").toString(), QString());
+        QVERIFY2(problems.isEmpty(), qPrintable(problems.join('\n')));
+    }
+
+    void deduplicatedReadsAsTextAndLinkKindHelpers()
+    {
+        // Backend::readsAsText delegates to Previewer::readsAsText consistently.
+        struct TextCase { QString kind, mime; bool expected; };
+        const QList<TextCase> textCases{
+            {"text", "text/plain", true},
+            {"code", "text/x-python", true},
+            {"spreadsheet", "text/csv", true},
+            {"spreadsheet", "text/tab-separated-values", true},
+            {"spreadsheet", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", false},
+            {"archive", "application/zip", false},
+            {"other", "application/octet-stream", false},
+        };
+        for (const auto &c : textCases) {
+            QCOMPARE(Previewer::readsAsText(c.kind, c.mime), c.expected);
+            QCOMPARE(Backend::readsAsText(c.kind, c.mime), c.expected);
+        }
+
+        // Canonical symlink errno mapping and invalid-link kind predicate.
+        QCOMPARE(FolderModel::linkKindForError(ELOOP), QStringLiteral("loop"));
+        QCOMPARE(FolderModel::linkKindForError(EACCES), QStringLiteral("unreadable"));
+        QCOMPARE(FolderModel::linkKindForError(EPERM), QStringLiteral("unreadable"));
+        QCOMPARE(FolderModel::linkKindForError(ENOENT), QStringLiteral("broken"));
+        QCOMPARE(FolderModel::linkKindForError(ENOTDIR), QStringLiteral("broken"));
+
+        QVERIFY(FolderModel::isInvalidLinkKind(QStringLiteral("broken")));
+        QVERIFY(FolderModel::isInvalidLinkKind(QStringLiteral("loop")));
+        QVERIFY(FolderModel::isInvalidLinkKind(QStringLiteral("unreadable")));
+        QVERIFY(!FolderModel::isInvalidLinkKind(QStringLiteral("folder")));
+        QVERIFY(!FolderModel::isInvalidLinkKind(QStringLiteral("text")));
+        QVERIFY(!FolderModel::isInvalidLinkKind(QString()));
     }
 
     // M6: PlaceMenu uses Shift (matching FileMenu), not Alt (which collides with Alt+Return).

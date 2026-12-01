@@ -2206,9 +2206,10 @@ QString FileOps::linkProblem(const QString &path) {
     if (::lstat(encoded.constData(), &lst) != 0 || !S_ISLNK(lst.st_mode))
         return {};
     const QString name = QFileInfo(path).fileName();
-    if (err == ELOOP)
+    const QString kind = FolderModel::linkKindForError(err);
+    if (kind == QLatin1String("loop"))
         return tr("Can't open %1: the link loops back on itself.").arg(name);
-    if (err == EACCES || err == EPERM)
+    if (kind == QLatin1String("unreadable"))
         return tr("Can't open %1: permission was refused.").arg(name);
     return tr("Can't open %1: the link's target doesn't exist.").arg(name);
 }

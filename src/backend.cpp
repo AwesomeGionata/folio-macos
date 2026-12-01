@@ -589,7 +589,7 @@ void Backend::describe(const QVariantMap &item, bool inTrash) {
     const QDateTime modified = item.value("modified").toDateTime();
     const qint64 size = item.value("size").toLongLong();
     const quint64 generation = ++*m_describing;
-    const bool knownInvalidLink = kind == "broken" || kind == "loop" || kind == "unreadable";
+    const bool knownInvalidLink = FolderModel::isInvalidLinkKind(kind);
     const QString cacheKey = path.startsWith('/') && modified.isValid()
                                  ? path + '\n' + kind + '\n' + mime + '\n' + (inTrash ? QLatin1Char('1') : QLatin1Char('0'))
                                        + '\n' + QString::number(modified.toMSecsSinceEpoch()) + '\n' + QString::number(size)
@@ -726,9 +726,7 @@ void Backend::describe(const QVariantMap &item, bool inTrash) {
                 invalidLink = true;
                 read.insert("path", path);
                 read.insert("mime", QStringLiteral("inode/symlink"));
-                read.insert("kind", err == ELOOP ? QStringLiteral("loop")
-                                  : (err == EACCES || err == EPERM) ? QStringLiteral("unreadable")
-                                  : QStringLiteral("broken"));
+                read.insert("kind", FolderModel::linkKindForError(err));
                 read.insert("linkTarget", QFileInfo(path).readSymLink());
             }
         }
