@@ -11452,6 +11452,13 @@ private slots:
                  qPrintable(QString("openButton bottom %1 exceeds pane height %2").arg(bottomRight.y()).arg(pane->height())));
     }
 
+<<<<<<< HEAD
+    void helpOverlayFitsWithoutTruncationAndScrollsWhenCompact()
+    {
+        QTemporaryDir dir;
+        const QByteArray wasConfig = qgetenv("XDG_CONFIG_HOME");
+        qputenv("XDG_CONFIG_HOME", QFile::encodeName(dir.path()));
+=======
     void ctrlLReselectsOpenPathBarAndRespectsModals()
     {
         QTemporaryDir dir;
@@ -11769,6 +11776,7 @@ private slots:
 
         const QByteArray wasConfig = qgetenv("XDG_CONFIG_HOME");
         qputenv("XDG_CONFIG_HOME", QFile::encodeName(config.path()));
+>>>>>>> origin/main
         const QFont appFont = QGuiApplication::font();
         const auto restore = qScopeGuard([&] {
             if (wasConfig.isEmpty())
@@ -11777,6 +11785,190 @@ private slots:
                 qputenv("XDG_CONFIG_HOME", wasConfig);
             QGuiApplication::setFont(appFont);
         });
+<<<<<<< HEAD
+        QDir(dir.path()).mkpath("omarchy");
+        const QString shellPath = dir.filePath("omarchy/shell.toml");
+        write(shellPath, "[font]\nbase-size = 12\n");
+
+        Theme theme(dir.filePath("theme"));
+        theme.followSystemFont();
+        QCOMPARE(theme.textScale(), 1.0);
+        QQmlEngine engine;
+        engine.rootContext()->setContextProperty("theme", &theme);
+        QStringList problems;
+        QObject::connect(&engine, &QQmlEngine::warnings, [&](const QList<QQmlError> &warnings) {
+            for (const QQmlError &warning : warnings)
+                problems << warning.toString();
+        });
+
+        QQmlComponent component(&engine);
+        component.setData(R"qml(
+            import QtQuick
+            import QtQuick.Controls
+            ApplicationWindow {
+                id: win
+                width: 1280
+                height: 800
+                visible: true
+                HelpOverlay {
+                    id: overlay
+                    objectName: "overlay"
+                    anchors.fill: parent
+                }
+            }
+        )qml", QUrl("qrc:/FolioUI/"));
+        std::unique_ptr<QObject> root(component.create());
+        QVERIFY2(root, qPrintable(component.errorString()));
+        auto *window = qobject_cast<QQuickWindow *>(root.get());
+        QVERIFY(window);
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+        QCoreApplication::processEvents();
+
+        auto *overlay = window->findChild<QQuickItem *>("overlay");
+        QVERIFY(overlay);
+        QVERIFY2(problems.isEmpty(), qPrintable(problems.join("\n")));
+
+        // Repeater delegates live in the visual tree (childItems) rather than
+        // QObject's child tree, so walk childItems() recursively.
+        auto allItems = [](QQuickItem *start) {
+            QList<QQuickItem *> result;
+            QList<QQuickItem *> stack{start};
+            while (!stack.isEmpty()) {
+                QQuickItem *item = stack.takeLast();
+                result << item;
+                for (QQuickItem *child : item->childItems())
+                    stack << child;
+            }
+            return result;
+        };
+        auto findFlick = [&]() -> QQuickItem * {
+            for (QQuickItem *child : allItems(overlay)) {
+                if (child->inherits("QQuickFlickable"))
+                    return child;
+            }
+            return nullptr;
+        };
+        auto findScrollBar = [&]() -> QQuickItem * {
+            for (QQuickItem *child : allItems(overlay)) {
+                if (child->inherits("QQuickScrollBar"))
+                    return child;
+            }
+            return nullptr;
+        };
+        auto findDescriptions = [&]() {
+            QList<QQuickItem *> result;
+            for (QQuickItem *child : allItems(overlay)) {
+                if (child->objectName() == "shortcutDescription")
+                    result << child;
+            }
+            return result;
+        };
+
+        // At 1280x800 (Folio's default size), two balanced columns expand past
+        // the old 400 px column cap with no horizontal overflow; when the window
+        // is wide enough for the installed font's natural two-column width
+        // (<= 1280 on Omarchy's monospace font; wider on bare container fallback
+        // fonts), no shortcut description truncates.
+        QTRY_COMPARE(overlay->property("columnCount").toInt(), 2);
+        QCoreApplication::processEvents();
+        QQuickItem *flick = findFlick();
+        QVERIFY(flick);
+        QQuickItem *card = flick->parentItem();
+        QVERIFY(card);
+        QQuickItem *scrollBar = findScrollBar();
+        QVERIFY(scrollBar);
+        auto *thumb = scrollBar->property("contentItem").value<QQuickItem *>();
+        QVERIFY(thumb);
+        QVERIFY2(card->width() > 900, qPrintable(QString("card stayed narrow at %1").arg(card->width())));
+        QVERIFY2(flick->property("contentWidth").toReal() <= flick->width() + 0.5,
+                 qPrintable(QString("horizontal overflow at 1280x800: contentWidth=%1 width=%2")
+                                .arg(flick->property("contentWidth").toReal()).arg(flick->width())));
+        QCOMPARE(thumb->isVisible(), flick->property("contentHeight").toReal() > flick->height());
+        QQuickItem *contentCol = nullptr;
+        for (QQuickItem *child : flick->property("contentItem").value<QQuickItem *>()->childItems()) {
+            if (child->implicitWidth() > 0) {
+                contentCol = child;
+                break;
+            }
+        }
+        QVERIFY(contentCol);
+        const int naturalWidth = qMax(1280, qCeil(contentCol->implicitWidth()) + 96);
+        if (window->width() < naturalWidth) {
+            window->resize(naturalWidth, 800);
+            QTRY_VERIFY(card->width() >= contentCol->implicitWidth() + 47);
+            QCoreApplication::processEvents();
+        }
+        const auto descriptions = findDescriptions();
+        QVERIFY2(descriptions.size() >= 30, qPrintable(QString("only %1 descriptions found").arg(descriptions.size())));
+        for (QQuickItem *desc : descriptions) {
+            QVERIFY2(!desc->property("truncated").toBool(),
+                     qPrintable(QString("truncated at %1x800: \"%2\" (width=%3, implicitWidth=%4)")
+                                    .arg(window->width())
+                                    .arg(desc->property("text").toString())
+                                    .arg(desc->width())
+                                    .arg(desc->implicitWidth())));
+        }
+
+        // At 480x480 (narrow window), it collapses cleanly to 1 column with no
+        // horizontal overflow and immediately shows the scroll bar when tall.
+        window->resize(480, 480);
+        QTRY_COMPARE(overlay->property("columnCount").toInt(), 1);
+        QCoreApplication::processEvents();
+        QVERIFY2(card->width() <= 480, qPrintable(QString("card width %1 > 480").arg(card->width())));
+        QVERIFY2(card->height() <= 480, qPrintable(QString("card height %1 > 480").arg(card->height())));
+        QVERIFY2(flick->property("contentWidth").toReal() <= flick->width() + 0.5,
+                 qPrintable(QString("horizontal overflow at 480x480: contentWidth=%1 width=%2")
+                                .arg(flick->property("contentWidth").toReal()).arg(flick->width())));
+        for (QQuickItem *desc : findDescriptions()) {
+            QQuickItem *row = desc->parentItem();
+            QVERIFY(row);
+            const QPointF rightEdge = row->mapToItem(card, QPointF(row->width(), 0));
+            QVERIFY2(rightEdge.x() <= card->width() + 0.5,
+                     qPrintable(QString("row overflows card at 480x480: right=%1 cardWidth=%2")
+                                    .arg(rightEdge.x()).arg(card->width())));
+        }
+        QVERIFY(flick->property("contentHeight").toReal() > flick->height());
+        QTRY_VERIFY(thumb->isVisible());
+
+        // At larger text scale (1.25x) on 1280x800, columnCount drops to 1 so
+        // descriptions still don't truncate and the scroll bar stays visible.
+        window->resize(1280, 800);
+        const QString tmp = dir.filePath("shell.tmp");
+        write(tmp, "[font]\nbase-size = 15\n");
+        QCOMPARE(::rename(QFile::encodeName(tmp).constData(), QFile::encodeName(shellPath).constData()), 0);
+        QTRY_COMPARE_WITH_TIMEOUT(theme.textScale(), 1.25, 2000);
+        QTRY_COMPARE(overlay->property("columnCount").toInt(), 1);
+        QCoreApplication::processEvents();
+        for (QQuickItem *desc : findDescriptions()) {
+            QVERIFY2(!desc->property("truncated").toBool(),
+                     qPrintable(QString("truncated at 1280x800 1.25x: \"%1\"").arg(desc->property("text").toString())));
+        }
+        QTRY_VERIFY(thumb->isVisible());
+
+        // A single-group overlay (like PreviewWindow) never creates empty
+        // columns even on a window wide enough for multiple columns.
+        window->resize(1600, 760);
+        QTRY_COMPARE(overlay->property("columnCount").toInt(), 2);
+        QVariantList singleGroup{
+            QVariantMap{
+                {"title", "Preview"},
+                {"shortcuts", QVariantList{
+                    QVariantList{"Previous / next file", QVariantList{QVariantList{"←"}, QVariantList{"→"}}},
+                    QVariantList{"Back / ahead 5 seconds", QVariantList{QVariantList{"Shift", "←"}, QVariantList{"Shift", "→"}}},
+                }},
+            }
+        };
+        overlay->setProperty("groups", singleGroup);
+        QTRY_COMPARE(overlay->property("columnCount").toInt(), 1);
+        QCoreApplication::processEvents();
+        for (QQuickItem *desc : findDescriptions()) {
+            QVERIFY2(!desc->property("truncated").toBool(),
+                     qPrintable(QString("preview description truncated: %1").arg(desc->property("text").toString())));
+        }
+        QTRY_VERIFY(!thumb->isVisible());
+        QVERIFY2(problems.isEmpty(), qPrintable(problems.join("\n")));
+        window->close();
+=======
         QVERIFY(QDir(config.path()).mkpath("omarchy"));
         write(config.filePath("omarchy/shell.toml"), "[font]\nbase-size = 16\n");
 
@@ -12125,6 +12317,7 @@ private slots:
         QVERIFY2(!said().contains("Permissions"), qPrintable(said()));
         QVERIFY2(!said().contains("Open with"), qPrintable(said()));
         QVERIFY(!pane->property("listed").toBool());
+>>>>>>> origin/main
     }
 
 private:
