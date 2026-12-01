@@ -21,6 +21,10 @@ endif()
 option(BUILD_TESTING "Build the tests" ON)
 
 find_package(Qt6 REQUIRED COMPONENTS Core Gui Network Qml Quick QuickControls2 DBus Concurrent)
+# On Qt 6.10+, Qt6Gui no longer auto-loads Qt6::GuiPrivate; request it
+# explicitly so Wayland xdg-foreign-v2 support stays enabled.
+set(QT_NO_PRIVATE_MODULE_WARNING ON)
+find_package(Qt6 QUIET OPTIONAL_COMPONENTS GuiPrivate)
 if(BUILD_TESTING)
   find_package(Qt6 REQUIRED COMPONENTS Test)
 endif()
@@ -42,6 +46,11 @@ target_link_libraries(folio_core PUBLIC
 if(WAYLAND_CLIENT_FOUND AND TARGET Qt6::GuiPrivate)
   target_link_libraries(folio_core PUBLIC Qt6::GuiPrivate PkgConfig::WAYLAND_CLIENT)
   target_compile_definitions(folio_core PRIVATE FOLIO_WAYLAND_FOREIGN=1)
+  message(STATUS "Wayland xdg-foreign-v2 transient-parent support: enabled")
+elseif(WAYLAND_CLIENT_FOUND)
+  message(WARNING "wayland-client found but Qt6::GuiPrivate missing; Wayland xdg-foreign-v2 transient parents disabled")
+else()
+  message(STATUS "Wayland xdg-foreign-v2 transient-parent support: disabled")
 endif()
 target_compile_options(folio_core PUBLIC -Wall -Wextra)
 
