@@ -465,7 +465,7 @@ void Backend::arrive(const QString &folder) {
     const QString remoteHome = folder + QDir::homePath();
     const QFileInfo target(m_mountBare && QFileInfo(remoteHome).isDir() ? remoteHome : folder);
     // An address can name a file, which opens its folder with it selected.
-    if (target.isDir() || !target.exists())
+    if (target.isDir() || (!target.exists() && !target.isSymLink()))
         navigate(target.filePath());
     else
         showItem(target.filePath());
@@ -893,7 +893,7 @@ bool Backend::goTyped(const QString &text) {
         navigate(target);
         return true;
     }
-    if (info.exists()) {
+    if (info.exists() || info.isSymLink()) {
         showItem(target);
         return true;
     }
