@@ -250,11 +250,15 @@ Rectangle {
             onDropped: (drop) => {
                 const ops = sidebar.targetFileOps
                 if (row.dropTrashes) {
+                    if (!drop.hasUrls)
+                        return
                     ops.trash(ops.localPaths(drop.urls))
                 } else {
+                    if (!ops.canDrop(drop.urls, row.dropPath))
+                        return
                     ops.dropInto(drop.urls, row.dropPath)
                 }
-                drop.accept(Qt.MoveAction)
+                drop.accept(drop.supportedActions & Qt.MoveAction ? Qt.MoveAction : drop.proposedAction)
             }
             // The trash only takes what's dropped on it.
             SpringOpen { id: spring; held: rowDrop.containsDrag && !row.dropTrashes; onOpened: row.clicked() }
@@ -447,7 +451,7 @@ Rectangle {
                             if (problem.length > 0)
                                 sidebar.target.showMessage(problem)
                         }
-                        drop.accept(Qt.LinkAction)
+                        drop.accept(drop.supportedActions & Qt.LinkAction ? Qt.LinkAction : drop.proposedAction)
                     }
                 }
             }
