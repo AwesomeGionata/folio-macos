@@ -113,11 +113,20 @@ FocusScope {
     }
     // The cursor's row, for the details to read the files beside it ahead.
     readonly property int currentIndex: view.item ? view.item.currentIndex : -1
-    readonly property var current: {
-        // Re-read when the folder changes underneath the selection.
-        backend.folder.count
-        const index = view.item ? view.item.currentIndex : -1
-        return index >= 0 ? backend.folder.get(index) : ({})
+    // Held steady while Backend::go() updates folder and breadcrumbs so
+    // PreviewPane and shortcuts never flash on a transient row 0.
+    property var current: ({})
+    Binding {
+        target: pane
+        property: "current"
+        when: !backend.navigating
+        restoreMode: Binding.RestoreNone
+        value: {
+            // Re-read when the folder changes underneath the selection.
+            backend.folder.count
+            const index = view.item ? view.item.currentIndex : -1
+            return index >= 0 ? backend.folder.get(index) : ({})
+        }
     }
     // An open preview stays on the selected item, followed once the
     // folder's loaded has put the cursor back on it: a re-read leaves
@@ -294,6 +303,8 @@ FocusScope {
         // on its row while a new file pushes its item down: loaded then puts
         // it back on the item.
         function onCurrentIndexChanged() {
+            if (backend.navigating)
+                return
             const path = backend.folder.get(view.item.currentIndex).path
             if (path) {
                 pane.lastPath = path

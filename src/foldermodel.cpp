@@ -172,12 +172,23 @@ QHash<int, QByteArray> FolderModel::roleNames() const {
     };
 }
 
+void FolderModel::classBegin() {
+    m_parsing = true;
+}
+
+void FolderModel::componentComplete() {
+    m_parsing = false;
+    if (!m_path.isEmpty())
+        loadPath();
+}
+
 void FolderModel::setShowHidden(bool show) {
     if (show == m_showHidden)
         return;
     m_showHidden = show;
     emit showHiddenChanged();
-    reload();
+    if (!m_parsing)
+        reload();
 }
 
 void FolderModel::setSortMode(const QString &sort) {
@@ -185,7 +196,8 @@ void FolderModel::setSortMode(const QString &sort) {
         return;
     m_sort = sort;
     emit sortModeChanged();
-    reload();
+    if (!m_parsing)
+        reload();
 }
 
 void FolderModel::setPath(const QString &path, const QString &sort) {
@@ -197,7 +209,7 @@ void FolderModel::setPath(const QString &path, const QString &sort) {
     const QString clean = path.isEmpty() || isView(path) ? path : QDir::cleanPath(path);
     if (clean != m_path)
         setPath(clean);
-    else if (resort)
+    else if (resort && !m_parsing)
         reload();
 }
 
@@ -210,6 +222,8 @@ void FolderModel::setQuery(const QString &query) {
         forgetExpanded();
     emit queryChanged();
     setSelected({});
+    if (m_parsing)
+        return;
     // Back to the folder: its remembered listing shows at once.
     if (m_query.isEmpty()) {
         if (const auto *cached = recentListings().object(cacheKey()))
@@ -224,7 +238,7 @@ void FolderModel::setItems(const QVariantList &items) {
     m_items = items;
     emit itemsChanged();
     // A plugin's view follows its polls.
-    if (isPluginView(m_path))
+    if (!m_parsing && isPluginView(m_path))
         reload();
 }
 
@@ -233,7 +247,8 @@ void FolderModel::setFilter(const QStringList &filter) {
         return;
     m_filter = filter;
     emit filterChanged();
-    reload();
+    if (!m_parsing)
+        reload();
 }
 
 void FolderModel::setPath(const QString &path) {
@@ -249,12 +264,16 @@ void FolderModel::setPath(const QString &path) {
     m_open.clear();
     emit pathChanged();
     // A search is of one folder; going elsewhere ends it.
-    if (!m_query.isEmpty()) {
+    if (!m_parsing && !m_query.isEmpty()) {
         m_query.clear();
         emit queryChanged();
     }
     setSelected({});
+    if (!m_parsing)
+        loadPath();
+}
 
+void FolderModel::loadPath() {
     // The old folder stays up while the new one is read, which locally takes
     // a few milliseconds: swapping straight from one to the other avoids an
     // empty frame between them. A slow listing (another machine's) clears it
@@ -269,13 +288,15 @@ void FolderModel::setPath(const QString &path) {
         clearEntries();
         return;
     }
-    if (const auto *cached = recentListings().object(cacheKey())) {
-        m_staleClear.stop();
-        setEntries(*cached);
-        setError({});
-        emit loaded();
-    } else {
-        m_staleClear.start();
+    if (m_query.isEmpty()) {
+        if (const auto *cached = recentListings().object(cacheKey())) {
+            m_staleClear.stop();
+            setEntries(*cached);
+            setError({});
+            emit loaded();
+        } else {
+            m_staleClear.start();
+        }
     }
     // Plugins' views have nothing to watch: their plugins are polled.
     if (!isPluginView(m_path))

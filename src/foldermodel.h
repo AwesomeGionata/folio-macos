@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QAbstractListModel>
+#include <QQmlParserStatus>
 #include <functional>
 #include <QDateTime>
 #include <QFileSystemWatcher>
@@ -20,8 +21,9 @@
 class QFileInfo;
 class QMimeDatabase;
 
-class FolderModel : public QAbstractListModel {
+class FolderModel : public QAbstractListModel, public QQmlParserStatus {
     Q_OBJECT
+    Q_INTERFACES(QQmlParserStatus)
     Q_PROPERTY(QString path READ path WRITE setPath NOTIFY pathChanged)
     Q_PROPERTY(int count READ count NOTIFY countChanged)
     Q_PROPERTY(bool loading READ loading NOTIFY loadingChanged)
@@ -103,6 +105,8 @@ public:
     void setFilter(const QStringList &filter);
 
     void setPath(const QString &path);
+    void classBegin() override;
+    void componentComplete() override;
     Q_INVOKABLE void reload();
     Q_INVOKABLE QVariantMap get(int row) const;
     Q_INVOKABLE int indexOf(const QString &name) const;
@@ -221,6 +225,7 @@ signals:
 
 private:
     void setLoading(bool loading);
+    void loadPath();
     // A search of the folder and below, its matches shown as they're found.
     void searchHere(quint64 generation);
     // Matches just found, each put in its place in the folder's order.
@@ -254,6 +259,7 @@ private:
     void forgetExpanded();
     void setSelected(const QSet<QString> &paths);
     bool m_loading = false;
+    bool m_parsing = false;
     QString m_error;
     bool m_showHidden = false;
     QString m_sort = "name";

@@ -9949,6 +9949,7 @@ private slots:
                 property alias cursor: folderView.currentIndex
                 FolderList { id: folderView; anchors.fill: parent; Component.onCompleted: focusView() }
                 function clickRow(row, modifiers) { folderView.itemAtIndex(row).clicked(modifiers) }
+                function hasRow(row) { return folderView.itemAtIndex(row) !== null }
             }
         )", QUrl::fromLocalFile(sourceFolder() + "/ListTreeTest.qml"));
         std::unique_ptr<QObject> root(component.create());
@@ -9987,7 +9988,12 @@ private slots:
         // Rows a folder opening lists above the cursor move its row, not
         // the cursor: what's selected stays selected.
         backend.navigate(home.filePath("files"));
-        QTRY_COMPARE(folder->rowCount(), 2);
+        QTRY_VERIFY(!folder->loading() && folder->rowCount() == 2);
+        QTRY_VERIFY([&] {
+            QVariant ready;
+            QMetaObject::invokeMethod(root.get(), "hasRow", Q_RETURN_ARG(QVariant, ready), Q_ARG(QVariant, 1));
+            return ready.toBool();
+        }());
         root->setProperty("cursor", 1);
         folder->selectRange(0, 1, false);
         QCOMPARE(folder->selectedCount(), 2);
@@ -15534,7 +15540,9 @@ private slots:
         write(dir.filePath("parent/sibling.txt"), "s");
         write(dir.filePath("parent/child/leaf.txt"), "l");
 
-        SplitFixture f(dir.path(), parentDir, QStringLiteral("columns"), QSize(2100, 640), 2, 900);
+        // Wide enough for both split panes to fit 3 columns + PreviewPane
+        // (3 * 261 + 300 = 1083 px per pane) once revealEnd lays out the row.
+        SplitFixture f(dir.path(), parentDir, QStringLiteral("columns"), QSize(2400, 640), 2, 900);
         QVERIFY(f.ready);
 
         const auto findRowInColumn = [&](const QString &folderPath, const QString &itemPath) -> QQuickItem * {
@@ -19253,6 +19261,250 @@ private slots:
         QPointer<QQuickWindow> closingSingle(singleWin);
         singleWin->close();
         QTRY_VERIFY(!closingSingle);
+    }
+
+    void folderModelQmlInitLoadsOnceWithFullCacheKey()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        write(dir.filePath(".hidden.txt"), "h");
+        write(dir.filePath("a.txt"), "a");
+        write(dir.filePath("b.bin"), "b");
+
+        // Warm the recentListings cache for this exact (path, showHidden, sort, filter) key.
+        FolderModel warm;
+        warm.setShowHidden(true);
+        warm.setSortMode("modified");
+        warm.setFilter({"*.txt"});
+        warm.setPath(dir.path());
+        QTRY_VERIFY(!warm.loading() && warm.rowCount() == 2);
+
+        qmlRegisterType<FolderModel>("Folio", 1, 0, "FolderModel");
+        QQmlEngine engine;
+        engine.rootContext()->setContextProperty("testPath", dir.path());
+        QQmlComponent component(&engine);
+        component.setData(R"(
+            import QtQuick
+            import Folio
+            FolderModel {
+                property int loadedCount: 0
+                property int syncCount: -1
+                path: testPath
+                showHidden: true
+                sortMode: "modified"
+                filter: ["*.txt"]
+                onLoaded: {
+                    loadedCount++
+                    if (syncCount < 0)
+                        syncCount = count
+                }
+            }
+        )", QUrl("qrc:/FolioUI/FolderModelInitTest.qml"));
+        std::unique_ptr<QObject> obj(component.create());
+        QVERIFY2(obj, qPrintable(component.errorString()));
+        auto *model = qobject_cast<FolderModel *>(obj.get());
+        QVERIFY(model);
+        // componentComplete() applies all properties before cache lookup, so the
+        // model hits cache synchronously once instead of reloading per property.
+        QCOMPARE(model->rowCount(), 2);
+        QCOMPARE(obj->property("syncCount").toInt(), 2);
+        QCOMPARE(obj->property("loadedCount").toInt(), 1);
+        QTRY_VERIFY(!model->loading());
+        QCOMPARE(obj->property("loadedCount").toInt(), 2);
+        QCOMPARE(model->rowCount(), 2);
+    }
+
+    void columnsNavigationPopulatesSynchronouslyWithoutRowZeroFlash()
+    {
+        QTemporaryDir home;
+        QVERIFY(home.isValid());
+        QVERIFY(QDir(home.path()).mkpath("00_alpha"));
+        write(home.filePath("00_alpha/a.txt"), "alpha");
+        for (int i = 0; i < 36; ++i)
+            QVERIFY(QDir(home.path()).mkpath(QString("01_pad%1").arg(i, 2, 10, QLatin1Char('0'))));
+        write(home.filePath(".secret"), "hidden");
+        const QString work = home.filePath("work");
+        const QString filesOnly = home.filePath("work/files_only");
+        QVERIFY(QDir(home.path()).mkpath("work/files_only"));
+        write(home.filePath("work/notes.txt"), "hello columns");
+        write(home.filePath("work/files_only/readme.txt"), "inside file");
+
+        Backend backend(home.path());
+        backend.folder()->setShowHidden(true);
+        backend.navigate(work);
+        backend.chooseSort("modified");
+        backend.navigate(home.path());
+        FileOps fileOps;
+        Theme theme(home.filePath("theme"));
+        Places places(home.path());
+        Translator translator(home.filePath("language"), home.path());
+        Thumbnails thumbnails(home.filePath("cache"), {home.filePath("none")});
+        qmlRegisterType<FolderModel>("Folio", 1, 0, "FolderModel");
+        qmlRegisterType<KineticScroll>("Folio", 1, 0, "KineticScroll");
+        qmlRegisterType<DragPicture>("Folio", 1, 0, "DragPicture");
+        std::unique_ptr<QQmlPropertyMap> pluginHost(QQmlPropertyMap::create());
+        pluginHost->insert("views", QVariantMap{});
+        QQmlEngine engine;
+        engine.rootContext()->setContextProperty("backend", &backend);
+        engine.rootContext()->setContextProperty("fileOps", &fileOps);
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("places", &places);
+        engine.rootContext()->setContextProperty("translator", &translator);
+        engine.rootContext()->setContextProperty("plugins", pluginHost.get());
+        engine.rootContext()->setContextProperty("chooser", static_cast<QObject *>(nullptr));
+        engine.addImageProvider("thumb", new ThumbnailProvider(&thumbnails));
+
+        QQmlComponent component(&engine);
+        component.setData(R"(
+            import QtQuick
+            Window {
+                id: win
+                width: 1280; height: 480; visible: true
+                property string viewMode: "columns"
+                property real zoom: 1
+                property var activePane: pane
+                property bool split: false
+                property bool helpVisible: false
+                property bool chooserTyping: false
+                property bool chooserAsking: false
+                property bool record: false
+                property var cols: null
+                property var seenCurrent: []
+                property var seenSelected: []
+                property var seenPreview: []
+                readonly property alias drags: drags
+                FileDrag { id: drags }
+                FolderPane {
+                    id: pane
+                    objectName: "pane"
+                    anchors.fill: parent
+                    focus: true
+                    onCurrentChanged: if (win.record) win.seenCurrent = win.seenCurrent.concat([current.name || ""])
+                }
+                Connections {
+                    target: win.cols
+                    function onSelectedChanged() { if (win.record) win.seenSelected = win.seenSelected.concat([win.cols.selected.name || ""]) }
+                }
+                Connections {
+                    target: pane.details
+                    function onItemChanged() { if (win.record) win.seenPreview = win.seenPreview.concat([pane.details.item.name || ""]) }
+                }
+            }
+        )", QUrl::fromLocalFile(sourceFolder() + "/ColumnsNoFlashTest.qml"));
+        std::unique_ptr<QObject> root(component.create());
+        QVERIFY2(root, qPrintable(component.errorString()));
+        auto *window = qobject_cast<QQuickWindow *>(root.get());
+        QVERIFY(window);
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+        auto *pane = window->findChild<QQuickItem *>("pane");
+        QVERIFY(pane);
+
+        // Warm caches for home, work, and filesOnly.
+        QTRY_VERIFY(!backend.folder()->loading() && backend.folder()->rowCount() >= 38);
+        backend.navigate(work);
+        QTRY_VERIFY(!backend.folder()->loading() && backend.folder()->rowCount() == 2);
+        backend.navigate(filesOnly);
+        QTRY_VERIFY(!backend.folder()->loading() && backend.folder()->rowCount() == 1);
+        backend.navigate(home.path());
+        QTRY_VERIFY(!backend.folder()->loading() && backend.folder()->rowCount() >= 38);
+
+        // Locate FolderColumns and its insideFolder model.
+        QQuickItem *columns = nullptr;
+        FolderModel *insideModel = nullptr;
+        for (auto *item : pane->findChildren<QQuickItem *>()) {
+            if (item->property("columnWidth").isValid() && item->property("selected").isValid()) {
+                columns = item;
+                break;
+            }
+        }
+        QVERIFY(columns);
+        for (auto *m : columns->findChildren<FolderModel *>()) {
+            if (m != backend.folder()) {
+                insideModel = m;
+                break;
+            }
+        }
+        QVERIFY(insideModel);
+
+        // 1. Navigating into `work` (at the bottom of `home`) must synchronously
+        // mark the new `home` ancestor column shown, populate it from cache,
+        // and scroll `work` into view — with no blank frame waiting on Qt.callLater.
+        backend.navigate(work);
+        QQuickItem *homeAncestor = nullptr;
+        QQuickItem *homeList = nullptr;
+        std::function<void(QQuickItem *)> findHome = [&](QQuickItem *item) {
+            if (homeAncestor)
+                return;
+            if (item->property("shown").isValid() && item->property("path").toString() == home.path()) {
+                homeAncestor = item;
+                for (auto *child : item->childItems()) {
+                    if (qobject_cast<FolderModel *>(child->property("model").value<QObject *>())) {
+                        homeList = child;
+                        break;
+                    }
+                }
+                return;
+            }
+            for (auto *child : item->childItems())
+                findHome(child);
+        };
+        findHome(columns);
+        QVERIFY(homeAncestor);
+        QVERIFY(homeAncestor->property("shown").toBool());
+        QVERIFY(homeList);
+        auto *homeModel = qobject_cast<FolderModel *>(homeList->property("model").value<QObject *>());
+        QVERIFY(homeModel);
+        QVERIFY(homeModel->rowCount() >= 38);
+        QVERIFY(homeList->property("contentY").toReal() > 0.0);
+
+        // 2. Select `notes.txt` in `work` so PreviewPane is open, then step back
+        // to `home` via goUp() and forward again. Neither pane.current,
+        // columns.selected, insideFolder.path, nor PreviewPane may ever flash
+        // row 0 (`00_alpha`).
+        QTRY_VERIFY(!backend.folder()->loading());
+        const int notesRow = backend.folder()->indexOf("notes.txt");
+        QVERIFY(notesRow >= 0);
+        QMetaObject::invokeMethod(columns, "select", Q_ARG(QVariant, notesRow), Q_ARG(QVariant, false));
+        QTRY_COMPARE(pane->property("current").toMap().value("name").toString(), QString("notes.txt"));
+        QTRY_VERIFY(pane->property("details").value<QObject *>() != nullptr);
+
+        QStringList seenInside;
+        QObject spyGuard;
+        QObject::connect(insideModel, &FolderModel::pathChanged, &spyGuard, [&] {
+            seenInside << insideModel->path();
+        });
+        root->setProperty("cols", QVariant::fromValue<QObject *>(columns));
+        root->setProperty("record", true);
+
+        const QString alphaPath = home.filePath("00_alpha");
+        backend.goUp();
+        QCOMPARE(backend.path(), home.path());
+        QCOMPARE(pane->property("current").toMap().value("name").toString(), QString("work"));
+        QCOMPARE(columns->property("selected").toMap().value("name").toString(), QString("work"));
+        QCOMPARE(insideModel->path(), work);
+        QVERIFY(!root->property("seenCurrent").toStringList().contains("00_alpha"));
+        QVERIFY(!root->property("seenSelected").toStringList().contains("00_alpha"));
+        QVERIFY(!seenInside.contains(alphaPath));
+        QVERIFY(!root->property("seenPreview").toStringList().contains("00_alpha"));
+
+        // Step back into `work`, then into `files_only` (selecting `readme.txt`),
+        // then back up to `work` and back up to `home`.
+        backend.navigate(work);
+        QCOMPARE(backend.path(), work);
+        backend.navigate(filesOnly);
+        QCOMPARE(backend.path(), filesOnly);
+        QCOMPARE(pane->property("current").toMap().value("name").toString(), QString("readme.txt"));
+        backend.goUp();
+        QCOMPARE(backend.path(), work);
+        QCOMPARE(pane->property("current").toMap().value("name").toString(), QString("files_only"));
+        backend.goUp();
+        QCOMPARE(backend.path(), home.path());
+        QCOMPARE(pane->property("current").toMap().value("name").toString(), QString("work"));
+        QCOMPARE(columns->property("selected").toMap().value("name").toString(), QString("work"));
+        QVERIFY(!root->property("seenCurrent").toStringList().contains("00_alpha"));
+        QVERIFY(!root->property("seenSelected").toStringList().contains("00_alpha"));
+        QVERIFY(!seenInside.contains(alphaPath));
+        QVERIFY(!root->property("seenPreview").toStringList().contains("00_alpha"));
     }
 
     void folderArrowModifiersAreIgnored_data()

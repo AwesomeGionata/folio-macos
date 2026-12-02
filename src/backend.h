@@ -42,6 +42,9 @@ class Backend : public QObject {
     Q_PROPERTY(int sortsRevision READ sortsRevision NOTIFY sortsChanged)
     Q_PROPERTY(QVariantMap details READ details NOTIFY detailsChanged)
     Q_PROPERTY(bool describing READ describing NOTIFY describingChanged)
+    // True while go() is updating the folder and breadcrumbs together, so
+    // views can hold their current selection until navigation finishes.
+    Q_PROPERTY(bool navigating READ navigating NOTIFY navigatingChanged)
 
 public:
     explicit Backend(const QString &home = {}, QObject *parent = nullptr);
@@ -103,6 +106,7 @@ public:
     }
     QVariantMap details() const;
     bool describing() const { return m_describingNow; }
+    bool navigating() const { return m_navigating; }
     Q_INVOKABLE void describe(const QVariantMap &item, bool inTrash = false);
     // The system's own name for a type ("JPEG image"), in the language of
     // the moment.
@@ -170,6 +174,7 @@ signals:
     void previewingChanged();
     void detailsChanged();
     void describingChanged();
+    void navigatingChanged();
     void newWindowRequested(const QString &path);
     void chosen(const QString &path);
     void selectRequested(const QString &name);
@@ -241,6 +246,7 @@ private:
     QVariantMap m_details;
     QCache<QString, QVariantMap> m_detailsCache{64};
     bool m_describingNow = false;
+    bool m_navigating = false;
     void setDescribing(bool describing);
     // Whose details they are (the path and its type, as a file can be
     // replaced by a folder of the same name), and the newest describe(),

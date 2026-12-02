@@ -13,6 +13,7 @@
 #include <QMimeDatabase>
 #include <QLockFile>
 #include <QPointer>
+#include <QScopeGuard>
 #include <QSettings>
 #include <QStorageInfo>
 #include <QUrl>
@@ -309,6 +310,17 @@ bool Backend::go(const QString &path, bool record) {
         m_history << clean;
         m_index = m_history.size() - 1;
     }
+    const bool wasNavigating = m_navigating;
+    if (!wasNavigating) {
+        m_navigating = true;
+        emit navigatingChanged();
+    }
+    const auto finishNavigation = qScopeGuard([this, wasNavigating] {
+        if (!wasNavigating && m_navigating) {
+            m_navigating = false;
+            emit navigatingChanged();
+        }
+    });
     m_folder.setPath(clean, sortFor(clean));
     if (s_working == this)
         moveWorkingDirectory();

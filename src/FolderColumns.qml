@@ -60,6 +60,9 @@ FocusScope {
     property int hidden: 0
     property string startingAt: ""
     property string lastPath: ""
+    property bool syncingTrail: false
+    property bool revealing: false
+    property bool pendingReveal: false
     function startAt(path) {
         startingAt = path
         if (backend.path === path)
@@ -68,9 +71,10 @@ FocusScope {
     function started() {
         startingAt = ""
         hidden = trail.count
-        revealEnd()
+        revealEnd(true)
     }
     function syncTrail() {
+        syncingTrail = true
         const want = []
         for (let i = 0; i + 1 < crumbs.length; ++i)
             want.push({ path: crumbs[i].path, next: crumbs[i + 1].name })
@@ -91,22 +95,52 @@ FocusScope {
         for (let i = same; i < want.length; ++i)
             trail.append(want[i])
         hidden = Math.min(hidden, trail.count)
-        if (startingAt.length > 0 && backend.path === startingAt)
-            started()
-        else if (navigated)
-            revealEnd()
+        const startedNow = startingAt.length > 0 && backend.path === startingAt
+        if (startedNow) {
+            startingAt = ""
+            hidden = trail.count
+        }
+        syncingTrail = false
+        if (startedNow || navigated) {
+            if (backend.navigating)
+                pendingReveal = true
+            else
+                revealEnd(true)
+        }
     }
     onCrumbsChanged: syncTrail()
     Component.onCompleted: syncTrail()
-    readonly property var selected: here.currentIndex >= 0 ? (backend.folder.count, backend.folder.get(here.currentIndex)) : ({})
+    // Held steady while Backend::go() updates folder and breadcrumbs so
+    // insideFolder and PreviewPane never flash on a transient row 0.
+    property var selected: ({})
+    Binding {
+        target: view
+        property: "selected"
+        when: !backend.navigating
+        restoreMode: Binding.RestoreNone
+        value: {
+            backend.folder.count
+            return here.currentIndex >= 0 ? backend.folder.get(here.currentIndex) : ({})
+        }
+    }
+    Connections {
+        target: backend
+        function onNavigatingChanged() {
+            if (!backend.navigating && view.pendingReveal) {
+                view.pendingReveal = false
+                view.revealEnd(true)
+            }
+        }
+    }
 
     // A hidden ancestor needs no listing until it is near the viewport.
     // Once shown, keep its model and scroll position just as before.
     function loadColumns() {
-        row.forceLayout()
+        if (syncingTrail || backend.navigating || flick.width <= 0)
+            return
         for (let i = 0; i < ancestors.count; ++i) {
             const column = ancestors.itemAt(i)
-            if (!column) continue
+            if (!column || column.shown) continue
             const x = column.mapToItem(flick, 0, 0).x
             if (x + column.width > -columnWidth && x < flick.width + columnWidth)
                 column.shown = true
@@ -119,16 +153,22 @@ FocusScope {
     // Keeps the newest columns in view as the trail grows, and the hidden
     // ones out of it: on the left, when mirrored. Never pushes the active
     // column past the leading edge in a narrow viewport.
-    function revealEnd() {
+    function revealEnd(forceLayout) {
+        if (syncingTrail || revealing || backend.navigating)
+            return
+        revealing = true
+        pendingReveal = false
+        if (forceLayout)
+            row.forceLayout()
         const hereStart = trail.count * columnStep
         const from = Math.min(hereStart, Math.max(view.hiddenWidth, row.width - flick.width))
         const contentWidth = Math.max(flick.width, row.width, view.hiddenWidth + flick.width)
         const most = Math.max(0, contentWidth - flick.width)
         flick.contentX = view.LayoutMirroring.enabled ? most - from : from
-        if (typeof view.loadColumns === "function")
-            Qt.callLater(view.loadColumns)
+        revealing = false
+        loadColumns()
     }
-    LayoutMirroring.onEnabledChanged: revealEnd()
+    LayoutMirroring.onEnabledChanged: Qt.callLater(view.revealEnd, true)
     function enter() {
         if (view.selected.isDir && (insideFolder.loading || insideFolder.count > 0 || insideFolder.error.length > 0))
             backend.navigate(view.selected.path)
@@ -153,9 +193,9 @@ FocusScope {
         flickDeceleration: 1800
         maximumFlickVelocity: 5000
         KineticScroll { target: flick; horizontal: true }
-        onContentXChanged: Qt.callLater(view.loadColumns)
-        onContentWidthChanged: view.revealEnd()
-        onWidthChanged: view.revealEnd()
+        onContentXChanged: if (!view.revealing) view.loadColumns()
+        onContentWidthChanged: view.revealEnd(false)
+        onWidthChanged: view.revealEnd(false)
         ScrollBar.horizontal: FolioScrollBar { }
 
         Row {
@@ -166,13 +206,12 @@ FocusScope {
             height: flick.height
             // Keep revealing the newest column even when flick.contentWidth is
             // clamped to width or hiddenWidth + width and doesn't change.
-            onWidthChanged: view.revealEnd()
+            onWidthChanged: view.revealEnd(false)
 
             // The folders on the way here, each showing which way the trail goes.
             Repeater {
                 id: ancestors
                 model: trail
-                onItemAdded: Qt.callLater(view.loadColumns)
                 Row {
                     id: ancestor
                     required property string path
@@ -185,11 +224,12 @@ FocusScope {
                         width: view.columnWidth
                         height: parent.height
                         model: folderLoader.item
+                        property bool revealed: false
                         Loader {
                             id: folderLoader
                             visible: false
                             active: ancestor.shown
-                            onLoaded: Qt.callLater(column.revealNext)
+                            onLoaded: column.revealNext()
                             sourceComponent: FolderModel {
                                 path: ancestor.path
                                 showHidden: backend.folder.showHidden
@@ -203,7 +243,14 @@ FocusScope {
                             target: translator
                             function onChanged() { if (column.model) column.model.reload() }
                         }
-                        function revealNext() { if (model) positionViewAtIndex(Math.max(0, model.indexOf(ancestor.next)), ListView.Contain) }
+                        function revealNext() {
+                            if (!model || model.count === 0 || height <= 0)
+                                return
+                            forceLayout()
+                            positionViewAtIndex(Math.max(0, model.indexOf(ancestor.next)), ListView.Contain)
+                            revealed = true
+                        }
+                        onHeightChanged: if (!revealed) revealNext()
                         ColumnDrop { items: column; folder: ancestor.path }
                         TapHandler {
                             acceptedButtons: Qt.RightButton
@@ -304,6 +351,7 @@ FocusScope {
                 width: view.columnWidth
                 height: row.height
                 visible: view.selected.isDir === true
+                onVisibleChanged: Qt.callLater(row.forceLayout)
                 TapHandler {
                     acceptedButtons: Qt.RightButton
                     onTapped: (point) => {
@@ -353,6 +401,7 @@ FocusScope {
                 id: detailsColumn
                 active: view.detailsFit && !!view.detailsPane && view.selected.path !== undefined && view.selected.isDir !== true
                 visible: active
+                onVisibleChanged: Qt.callLater(row.forceLayout)
                 width: view.detailsWidth
                 height: row.height
                 source: "PreviewPane.qml"
