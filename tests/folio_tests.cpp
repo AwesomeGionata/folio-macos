@@ -19255,6 +19255,400 @@ private slots:
         QTRY_VERIFY(!closingSingle);
     }
 
+    void folderArrowModifiersAreIgnored_data()
+    {
+        QTest::addColumn<QString>("viewType");
+        QTest::newRow("columns") << QStringLiteral("FolderColumns");
+        QTest::newRow("list") << QStringLiteral("FolderList");
+        QTest::newRow("grid") << QStringLiteral("FolderGrid");
+    }
+
+    void folderArrowModifiersAreIgnored()
+    {
+        QFETCH(QString, viewType);
+        QTemporaryDir home;
+        QVERIFY(QDir(home.path()).mkpath("files/alpha"));
+        write(home.filePath("files/alpha/inside.txt"), "x");
+        for (int i = 0; i < 12; ++i)
+            write(home.filePath(QString("files/file-%1.txt").arg(i, 2, 10, QLatin1Char('0'))), "x");
+
+        Backend backend(home.path());
+        const QString filesPath = home.filePath("files");
+        backend.navigate(filesPath);
+        QTRY_COMPARE(backend.folder()->rowCount(), 13);
+
+        Theme theme(home.filePath("theme"));
+        FileOps fileOps;
+        Translator translator(home.filePath("language"), home.path());
+        Thumbnails thumbnails(home.filePath("cache"), {home.filePath("none")});
+        qmlRegisterType<FolderModel>("Folio", 1, 0, "FolderModel");
+
+        QQmlEngine engine;
+        engine.addImageProvider("plugin-icon", new PluginIconProvider);
+        QStringList warnings;
+        QObject::connect(&engine, &QQmlEngine::warnings, [&](const QList<QQmlError> &list) {
+            for (const QQmlError &w : list)
+                warnings << w.toString();
+        });
+        engine.rootContext()->setContextProperty("backend", &backend);
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("fileOps", &fileOps);
+        engine.rootContext()->setContextProperty("translator", &translator);
+        engine.rootContext()->setContextProperty("plugins", QVariantMap{{"views", QVariantMap{}}});
+        engine.addImageProvider("thumb", new ThumbnailProvider(&thumbnails));
+
+        QQmlComponent component(&engine);
+        component.setData(QString(R"(
+            import QtQuick
+            Window {
+                width: 720; height: 480; visible: true
+                property alias cursor: folderView.currentIndex
+                property int parentArrows: 0
+                Item {
+                    anchors.fill: parent
+                    Keys.onPressed: (event) => {
+                        if (event.key === Qt.Key_Left || event.key === Qt.Key_Right
+                                || event.key === Qt.Key_Up || event.key === Qt.Key_Down) {
+                            parentArrows++
+                            event.accepted = true
+                        }
+                    }
+                    %1 {
+                        id: folderView
+                        anchors.fill: parent
+                        Component.onCompleted: focusView()
+                    }
+                }
+                function letGo() { folderView.letGo() }
+                function selectRow(row) { folderView.select(row, false) }
+                function focusView() { folderView.focusView() }
+            }
+        )").arg(viewType).toUtf8(), QUrl::fromLocalFile(sourceFolder() + "/ArrowModifiersTest.qml"));
+        std::unique_ptr<QObject> root(component.create());
+        QVERIFY2(root, qPrintable(component.errorString()));
+        auto *window = qobject_cast<QQuickWindow *>(root.get());
+        window->requestActivate();
+        QVERIFY(QTest::qWaitForWindowActive(window));
+
+        FolderModel *folder = backend.folder();
+        QVERIFY(QMetaObject::invokeMethod(root.get(), "selectRow", Q_ARG(QVariant, 0)));
+        QCOMPARE(root->property("cursor").toInt(), 0);
+        QCOMPARE(folder->selectedCount(), 1);
+        QVERIFY(folder->get(0).value("isDir").toBool());
+
+        // Ctrl, Alt, and Meta arrow combos (with or without Shift) must not move
+        // the cursor, alter selection, expand a folder, navigate, or swallow the key.
+        const QList<Qt::KeyboardModifiers> blockedMods = {
+            Qt::ControlModifier,
+            Qt::AltModifier,
+            Qt::MetaModifier,
+            Qt::ControlModifier | Qt::ShiftModifier,
+            Qt::AltModifier | Qt::ShiftModifier,
+            Qt::MetaModifier | Qt::ShiftModifier,
+        };
+        const QList<Qt::Key> arrows = { Qt::Key_Left, Qt::Key_Right, Qt::Key_Up, Qt::Key_Down };
+        int expectedParentArrows = 0;
+        for (Qt::KeyboardModifiers mods : blockedMods) {
+            for (Qt::Key key : arrows) {
+                QTest::keyClick(window, key, mods);
+                ++expectedParentArrows;
+                QCOMPARE(root->property("parentArrows").toInt(), expectedParentArrows);
+                QCOMPARE(root->property("cursor").toInt(), 0);
+                QCOMPARE(folder->selectedCount(), 1);
+                QVERIFY(!folder->isExpanded(0));
+                QCOMPARE(backend.path(), filesPath);
+            }
+        }
+
+        // In list and columns views, Shift+Left/Right are not selection gestures and
+        // must not trigger tree expand/collapse or folder navigation either.
+        if (viewType != QStringLiteral("FolderGrid")) {
+            for (Qt::Key key : { Qt::Key_Left, Qt::Key_Right }) {
+                QTest::keyClick(window, key, Qt::ShiftModifier);
+                ++expectedParentArrows;
+                QCOMPARE(root->property("parentArrows").toInt(), expectedParentArrows);
+                QCOMPARE(root->property("cursor").toInt(), 0);
+                QCOMPARE(folder->selectedCount(), 1);
+                QVERIFY(!folder->isExpanded(0));
+                QCOMPARE(backend.path(), filesPath);
+            }
+        }
+
+        // With no cursor, modified Down must not snap to item 0 in any view (notably FolderGrid).
+        QVERIFY(QMetaObject::invokeMethod(root.get(), "letGo"));
+        QCOMPARE(root->property("cursor").toInt(), -1);
+        for (Qt::KeyboardModifiers mods : { Qt::ControlModifier, Qt::AltModifier, Qt::MetaModifier }) {
+            QTest::keyClick(window, Qt::Key_Down, mods);
+            ++expectedParentArrows;
+            QCOMPARE(root->property("parentArrows").toInt(), expectedParentArrows);
+            QCOMPARE(root->property("cursor").toInt(), -1);
+        }
+
+        // Plain Down snaps to item 0 and is consumed by the view; Shift+Down extends selection.
+        QTest::keyClick(window, Qt::Key_Down);
+        QCOMPARE(root->property("parentArrows").toInt(), expectedParentArrows);
+        QCOMPARE(root->property("cursor").toInt(), 0);
+        QCOMPARE(folder->selectedCount(), 1);
+
+        QTest::keyClick(window, Qt::Key_Down, Qt::ShiftModifier);
+        QCOMPARE(root->property("parentArrows").toInt(), expectedParentArrows);
+        QVERIFY(root->property("cursor").toInt() > 0);
+        QVERIFY(folder->selectedCount() > 1);
+
+        // Plain Up returns to 0 (collapsing selection); plain Right/Left still work per view.
+        QTest::keyClick(window, Qt::Key_Up);
+        QCOMPARE(root->property("parentArrows").toInt(), expectedParentArrows);
+        QCOMPARE(root->property("cursor").toInt(), 0);
+        QCOMPARE(folder->selectedCount(), 1);
+
+        if (viewType == QStringLiteral("FolderGrid")) {
+            QTest::keyClick(window, Qt::Key_Right);
+            QCOMPARE(root->property("cursor").toInt(), 1);
+            QTest::keyClick(window, Qt::Key_Left);
+            QCOMPARE(root->property("cursor").toInt(), 0);
+            QTest::keyClick(window, Qt::Key_Right, Qt::ShiftModifier);
+            QCOMPARE(root->property("cursor").toInt(), 1);
+            QCOMPARE(folder->selectedCount(), 2);
+        } else if (viewType == QStringLiteral("FolderList")) {
+            QTest::keyClick(window, Qt::Key_Right);
+            QTRY_VERIFY(folder->isExpanded(0));
+            QTest::keyClick(window, Qt::Key_Left);
+            QTRY_VERIFY(!folder->isExpanded(0));
+        } else {
+            QTest::keyClick(window, Qt::Key_Right);
+            QTRY_COMPARE(backend.path(), home.filePath("files/alpha"));
+            QTest::keyClick(window, Qt::Key_Left);
+            QTRY_COMPARE(backend.path(), filesPath);
+        }
+        QCOMPARE(root->property("parentArrows").toInt(), expectedParentArrows);
+        QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join("\n")));
+    }
+
+    void folderPaneArrowShortcutsWorkAcrossViews_data()
+    {
+        QTest::addColumn<QString>("mode");
+        QTest::newRow("columns") << QStringLiteral("columns");
+        QTest::newRow("list") << QStringLiteral("list");
+        QTest::newRow("grid") << QStringLiteral("grid");
+    }
+
+    void folderPaneArrowShortcutsWorkAcrossViews()
+    {
+        QFETCH(QString, mode);
+        QTemporaryDir home, plugins;
+        QVERIFY(QDir(home.path()).mkpath("sub"));
+        for (int i = 0; i < 12; ++i)
+            write(home.filePath(QString("sub/item-%1.txt").arg(i, 2, 10, QLatin1Char('0'))), "x");
+
+        Backend backend(home.path());
+        Theme theme(home.filePath("theme"));
+        Places places(home.path());
+        FileOps fileOps;
+        Plugins bundled("en", {plugins.path()}, home.filePath("folio.conf"));
+        Translator translator(home.filePath("language"), home.path());
+        Thumbnails thumbnails(home.filePath("cache"), {home.filePath("none")});
+        qmlRegisterType<FolderModel>("Folio", 1, 0, "FolderModel");
+
+        QQmlEngine engine;
+        engine.addImageProvider("thumb", new ThumbnailProvider(&thumbnails));
+        engine.rootContext()->setContextProperty("backend", &backend);
+        engine.rootContext()->setContextProperty("chooser", static_cast<QObject *>(nullptr));
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("fileOps", &fileOps);
+        engine.rootContext()->setContextProperty("plugins", &bundled);
+        engine.rootContext()->setContextProperty("translator", &translator);
+        engine.rootContext()->setContextProperty("places", &places);
+
+        QQmlComponent component(&engine);
+        component.setData(QString(R"(
+            import QtQuick
+            import QtQuick.Controls
+            ApplicationWindow {
+                width: 900; height: 620; visible: true
+                property string viewMode: "%1"
+                property real zoom: 1
+                property bool split: false
+                property bool helpVisible: false
+                property var activePane: null
+                function raise() {}
+                function requestActivate() {}
+                FolderPane { id: pane; anchors.fill: parent; focus: true }
+                Component.onCompleted: activePane = pane
+                readonly property var paneItem: pane
+            }
+        )").arg(mode).toUtf8(), QUrl::fromLocalFile(sourceFolder() + "/PaneArrowShortcutsTest.qml"));
+        std::unique_ptr<QObject> root(component.create());
+        QVERIFY2(root, qPrintable(component.errorString()));
+        auto *window = qobject_cast<QQuickWindow *>(root.get());
+        window->requestActivate();
+        QVERIFY(QTest::qWaitForWindowActive(window));
+        auto *pane = root->property("paneItem").value<QObject *>();
+
+        const QString subPath = home.filePath("sub");
+        backend.navigate(home.path());
+        QTRY_COMPARE(backend.path(), home.path());
+        backend.navigate(subPath);
+        QTRY_COMPARE(backend.folder()->count(), 12);
+        QVERIFY(QMetaObject::invokeMethod(pane, "focusView"));
+
+        // Move to a middle row where both Up and Down can move, then verify each
+        // Ctrl+arrow separately does not move the cursor or navigate.
+        QTest::keyClick(window, Qt::Key_Down);
+        const int rowAfterDown = pane->property("currentIndex").toInt();
+        QVERIFY(rowAfterDown > 0 && rowAfterDown < 11);
+        QTest::keyClick(window, Qt::Key_Down, Qt::ControlModifier);
+        QCOMPARE(pane->property("currentIndex").toInt(), rowAfterDown);
+        QTest::keyClick(window, Qt::Key_Up, Qt::ControlModifier);
+        QCOMPARE(pane->property("currentIndex").toInt(), rowAfterDown);
+        QTest::keyClick(window, Qt::Key_Left, Qt::ControlModifier);
+        QCOMPARE(pane->property("currentIndex").toInt(), rowAfterDown);
+        QCOMPARE(backend.path(), subPath);
+        QTest::keyClick(window, Qt::Key_Right, Qt::ControlModifier);
+        QCOMPARE(pane->property("currentIndex").toInt(), rowAfterDown);
+        QCOMPARE(backend.path(), subPath);
+
+        // Alt+Left goes back, Alt+Right goes forward, and Alt+Up goes up.
+        QTest::keyClick(window, Qt::Key_Left, Qt::AltModifier);
+        QTRY_COMPARE(backend.path(), home.path());
+        QTest::keyClick(window, Qt::Key_Right, Qt::AltModifier);
+        QTRY_COMPARE(backend.path(), subPath);
+        QTest::keyClick(window, Qt::Key_Up, Qt::AltModifier);
+        QTRY_COMPARE(backend.path(), home.path());
+    }
+
+    void pathBarSpacerAndSidebarFooterMargin()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QByteArray wasConfig = qgetenv("XDG_CONFIG_HOME");
+        qputenv("XDG_CONFIG_HOME", QFile::encodeName(dir.path()));
+        const QFont appFont = QGuiApplication::font();
+        const auto restore = qScopeGuard([&] {
+            if (wasConfig.isEmpty())
+                qunsetenv("XDG_CONFIG_HOME");
+            else
+                qputenv("XDG_CONFIG_HOME", wasConfig);
+            QGuiApplication::setFont(appFont);
+        });
+        QVERIFY(QDir(dir.path()).mkpath("omarchy"));
+        const QString shellPath = dir.filePath("omarchy/shell.toml");
+        write(shellPath, "[font]\nbase-size = 12\n");
+
+        Theme theme(dir.filePath("theme"));
+        theme.followSystemFont();
+        QCOMPARE(theme.textScale(), 1.0);
+
+        Backend backend(dir.path());
+        Places places(dir.path());
+        FileOps fileOps;
+        Plugins bundled("en", {}, dir.filePath("folio.conf"));
+        Translator translator(dir.filePath("language"), dir.path());
+
+        QQmlEngine engine;
+        engine.addImageProvider("plugin-icon", new PluginIconProvider);
+        QStringList warnings;
+        QObject::connect(&engine, &QQmlEngine::warnings, [&](const QList<QQmlError> &list) {
+            for (const QQmlError &w : list)
+                warnings << w.toString();
+        });
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("translator", &translator);
+        engine.rootContext()->setContextProperty("backend", &backend);
+        engine.rootContext()->setContextProperty("places", &places);
+        engine.rootContext()->setContextProperty("fileOps", &fileOps);
+        engine.rootContext()->setContextProperty("plugins", &bundled);
+        engine.rootContext()->setContextProperty("chooser", static_cast<QObject *>(nullptr));
+
+        QQmlComponent comp(&engine);
+        comp.setData(R"qml(
+            import QtQuick
+            Window {
+                width: 600; height: 500; visible: true
+                property QtObject fakePane: QtObject {
+                    property string viewMode: "columns"
+                    property bool editingPath: false
+                    property bool modalOpen: false
+                    property var sortOrders: [{ mode: "name", label: "Name", glyph: "sort-name", tip: "Sorted by name" }]
+                    property var currentSort: sortOrders[0]
+                    property var paneBackend: backend
+                    property var paneFileOps: fileOps
+                    function cycleView() {}
+                    function focusView() {}
+                }
+                PathBar {
+                    id: bar
+                    objectName: "bar"
+                    width: 500
+                    closable: false
+                }
+                Sidebar {
+                    id: sidebar
+                    objectName: "sidebar"
+                    y: bar.height
+                    width: 190
+                    height: 400
+                    pane: fakePane
+                    target: backend
+                }
+            }
+        )qml", QUrl("qrc:/FolioUI/PathBarSidebarLayoutTest.qml"));
+        QVERIFY2(comp.isReady(), qPrintable(comp.errorString()));
+        std::unique_ptr<QObject> root(comp.create());
+        QVERIFY2(root, qPrintable(comp.errorString()));
+        auto *window = qobject_cast<QQuickWindow *>(root.get());
+        QVERIFY(window);
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+        QCoreApplication::processEvents();
+
+        auto *bar = window->findChild<QQuickItem *>("bar");
+        auto *sidebar = window->findChild<QQuickItem *>("sidebar");
+        QVERIFY(bar && sidebar);
+
+        // 1. PathBar: no dead right-side spacer when closable is false.
+        QQuickItem *crumbsFlick = findVisibleItem(bar, [](QQuickItem *it) {
+            return it->inherits("QQuickFlickable");
+        });
+        QVERIFY(crumbsFlick);
+        const qreal nonClosableRight = crumbsFlick->mapToItem(bar, QPointF(crumbsFlick->width(), 0)).x();
+        QCOMPARE(nonClosableRight, bar->width() - 20.0);
+
+        bar->setProperty("closable", true);
+        QQuickItem *closeBtn = findChildProp(bar, "glyph", QStringLiteral("close"));
+        QVERIFY(closeBtn);
+        QTRY_VERIFY(closeBtn->isVisible());
+        QTRY_COMPARE(closeBtn->mapToItem(bar, QPointF(0, 0)).x()
+                     - crumbsFlick->mapToItem(bar, QPointF(crumbsFlick->width(), 0)).x(), 24.0);
+        const qreal closableRight = crumbsFlick->mapToItem(bar, QPointF(crumbsFlick->width(), 0)).x();
+        QVERIFY(nonClosableRight > closableRight);
+
+        bar->setProperty("closable", false);
+        QTRY_COMPARE(crumbsFlick->mapToItem(bar, QPointF(crumbsFlick->width(), 0)).x(), bar->width() - 20.0);
+
+        // 2. Sidebar: flickable bottom margin binds directly to the footer ViewButtons height.
+        QQuickItem *sidebarFlick = findVisibleItem(sidebar, [](QQuickItem *it) {
+            return it->inherits("QQuickFlickable");
+        });
+        QQuickItem *buttons = findViewButtons(sidebar);
+        QVERIFY(sidebarFlick && buttons);
+        QCOMPARE(sidebar->height() - sidebarFlick->height(), buttons->implicitHeight() + 24.0);
+
+        // Scaling textScale live updates ViewButtons and the sidebar's bottom margin together.
+        const QString tmp = dir.filePath("shell.tmp");
+        write(tmp, "[font]\nbase-size = 18\n");
+        QCOMPARE(::rename(QFile::encodeName(tmp).constData(), QFile::encodeName(shellPath).constData()), 0);
+        QTRY_COMPARE_WITH_TIMEOUT(theme.textScale(), 1.5, 2000);
+        QCoreApplication::processEvents();
+        QCOMPARE(buttons->implicitHeight(), 39.0);
+        QCOMPARE(sidebar->height() - sidebarFlick->height(), buttons->implicitHeight() + 24.0);
+
+        // Without a pane (footer unloaded), no bottom margin is reserved.
+        sidebar->setProperty("pane", QVariant::fromValue(static_cast<QObject *>(nullptr)));
+        QCoreApplication::processEvents();
+        QCOMPARE(sidebarFlick->height(), sidebar->height());
+
+        QVERIFY2(warnings.isEmpty(), qPrintable(warnings.join("\n")));
+    }
+
 private:
     static void closeAndFlush(QQuickWindow *window)
     {
