@@ -1731,6 +1731,51 @@ private slots:
         QCOMPARE(FolderModel::itemCount(dir.path(), false, [&] { return ++checks > 1; }), -1);
     }
 
+    void folderUnreadableCountIsUnknown()
+    {
+        if (::geteuid() == 0)
+            QSKIP("root can read 0000 directories");
+
+        QTemporaryDir dir;
+        QDir(dir.path()).mkpath("a_locked");
+        QDir(dir.path()).mkpath("b_empty");
+        QDir(dir.path()).mkpath("c_full");
+        write(dir.filePath("a_locked/secret.txt"), "x");
+        write(dir.filePath("c_full/one.txt"), "x");
+        write(dir.filePath("c_full/two.txt"), "x");
+
+        const QString locked = dir.filePath("a_locked");
+        const QByteArray encodedLocked = QFile::encodeName(locked);
+        QCOMPARE(::chmod(encodedLocked.constData(), 0000), 0);
+        const auto restore = qScopeGuard([encodedLocked] { ::chmod(encodedLocked.constData(), 0700); });
+
+        QCOMPARE(FolderModel::itemCount(locked, false), -1);
+        QCOMPARE(FolderModel::itemCount(dir.filePath("b_empty"), false), 0);
+        QCOMPARE(FolderModel::itemCount(dir.filePath("c_full"), false), 2);
+
+        FolderModel::Entry lockedEntry;
+        lockedEntry.path = locked;
+        lockedEntry.itemCount = 5;
+        FolderModel::summarize(lockedEntry, false);
+        QCOMPARE(lockedEntry.itemCount, -1);
+        QVERIFY(lockedEntry.peek.isEmpty());
+
+        FolderModel::Entry emptyEntry;
+        emptyEntry.path = dir.filePath("b_empty");
+        FolderModel::summarize(emptyEntry, false);
+        QCOMPARE(emptyEntry.itemCount, 0);
+
+        // An unreadable folder stays unknown (-1) without preventing later
+        // siblings from getting their counts.
+        FolderModel model;
+        QSignalSpy loaded(&model, &FolderModel::loaded);
+        model.setPath(dir.path());
+        QVERIFY(loaded.wait(3000));
+        QTRY_COMPARE(model.get(1).value("itemCount").toInt(), 0);
+        QTRY_COMPARE(model.get(2).value("itemCount").toInt(), 2);
+        QCOMPARE(model.get(0).value("itemCount").toInt(), -1);
+    }
+
     void folderModelLoadsInTheBackground()
     {
         QTemporaryDir dir;
@@ -5654,6 +5699,90 @@ private slots:
         QCOMPARE(places.pinned().size(), 1);
     }
 
+    void placesUnpinReportsSaveFailure()
+    {
+        if (::geteuid() == 0)
+            QSKIP("root ignores directory write permissions");
+
+        QTemporaryDir home;
+        QDir(home.path()).mkpath("Work/folio");
+        Places places(home.path());
+        QCOMPARE(places.pin(home.filePath("Work/folio")), QString());
+        QVERIFY(places.isPinned(home.filePath("Work/folio")));
+
+        const QString gtkDir = home.filePath(".config/gtk-3.0");
+        QVERIFY(QFile::setPermissions(gtkDir, QFile::ReadOwner | QFile::ExeOwner));
+        const auto restore = qScopeGuard([gtkDir] {
+            QFile::setPermissions(gtkDir, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+        });
+
+        QSignalSpy failed(&places, &Places::failed);
+        QSignalSpy changed(&places, &Places::changed);
+        places.unpin(home.filePath("Work/folio"));
+        QCOMPARE(failed.count(), 1);
+        QVERIFY(failed.last().first().toString().startsWith("Couldn't save the pin"));
+        QCOMPARE(changed.count(), 0);
+        QVERIFY(places.isPinned(home.filePath("Work/folio")));
+        QCOMPARE(places.pinned().size(), 1);
+    }
+
+    void placesRenameUpdatesPinnedDescendants()
+    {
+        QTemporaryDir home;
+        for (const char *dir : {"Work/direct", "Work/sub/deep", "Work/sub/my space", "Work2/other"})
+            QDir(home.path()).mkpath(dir);
+
+        const QString bookmarks = home.filePath(".config/gtk-3.0/bookmarks");
+        QDir().mkpath(QFileInfo(bookmarks).absolutePath());
+        write(bookmarks,
+              QUrl::fromLocalFile(home.filePath("Work/direct")).toEncoded() + " Direct  \n"
+              + QUrl::fromLocalFile(home.filePath("Work/sub/deep")).toEncoded() + " Deep\n"
+              + QUrl::fromLocalFile(home.filePath("Work/sub/my space")).toEncoded() + "\n"
+              + QUrl::fromLocalFile(home.filePath("Work2/other")).toEncoded() + " Sibling\n"
+              + QUrl::fromLocalFile(home.filePath("OldFolder/child")).toEncoded() + " Stale\n"
+              + "sftp://studio/Work/remote Remote\n");
+
+        Places places(home.path());
+        QCOMPARE(places.pinned().size(), 4);
+
+        QVERIFY(QDir(home.path()).rename("Work", "Projects"));
+        places.renamed(home.filePath("Work"), home.filePath("Projects"));
+
+        // Renaming a regular file that reuses a removed folder's name must not
+        // rewrite saved bookmarks under that old folder path.
+        write(home.filePath("OldFolder"), "regular file");
+        QVERIFY(QFile::rename(home.filePath("OldFolder"), home.filePath("RenamedFile")));
+        places.renamed(home.filePath("OldFolder"), home.filePath("RenamedFile"));
+
+        QVERIFY(places.isPinned(home.filePath("Projects/direct")));
+        QVERIFY(places.isPinned(home.filePath("Projects/sub/deep")));
+        QVERIFY(places.isPinned(home.filePath("Projects/sub/my space")));
+        QVERIFY(!places.isPinned(home.filePath("Work/direct")));
+        QVERIFY(!places.isPinned(home.filePath("Work/sub/deep")));
+        QVERIFY(places.isPinned(home.filePath("Work2/other")));
+
+        QHash<QString, QString> namesByPath;
+        for (const QVariant &v : places.pinned()) {
+            const QVariantMap map = v.toMap();
+            namesByPath.insert(map.value("path").toString(), map.value("name").toString());
+        }
+        QCOMPARE(namesByPath.value(home.filePath("Projects/direct")), QString("Direct"));
+        QCOMPARE(namesByPath.value(home.filePath("Projects/sub/deep")), QString("Deep"));
+        QCOMPARE(namesByPath.value(home.filePath("Projects/sub/my space")), QString("my space"));
+        QCOMPARE(namesByPath.value(home.filePath("Work2/other")), QString("Sibling"));
+
+        QFile file(bookmarks);
+        QVERIFY(file.open(QIODevice::ReadOnly));
+        const QByteArray saved = file.readAll();
+        QVERIFY(saved.contains(QUrl::fromLocalFile(home.filePath("Projects/direct")).toEncoded() + " Direct  \n"));
+        QVERIFY(saved.contains("sftp://studio/Work/remote Remote"));
+        QVERIFY(saved.contains("Work2/other"));
+        QVERIFY(saved.contains("OldFolder/child"));
+        QVERIFY(!saved.contains("RenamedFile/child"));
+        QVERIFY(!saved.contains("Work/direct"));
+        QVERIFY(!saved.contains("Work/sub"));
+    }
+
     // Hide in a Home folder's sidebar menu takes it out of Home; Show in
     // Home puts it back. A hidden one can be pinned, and a rename takes its
     // hiding (or its pin) along.
@@ -7673,6 +7802,8 @@ private slots:
             {"/boot", "/dev/nvme0n1p1", "vfat", "EFI"},
             {"/tmp", "tmpfs", "tmpfs", ""},
             {"/var/lib/snapd/snap/core", "/dev/loop3", "squashfs", ""},
+            {"/mnt/swap", "/dev/zram0", "ext4", ""},
+            {"/mnt/overlay", "/dev/sdc1", "overlay", ""},
             {"/mnt/archive", "/dev/sda1", "ext4", ""},
             {"/run/media/me/Photos", "/dev/sdb1", "exfat", "Photos"},
             {"/run/media/me/Photos/again", "/dev/sdb1", "exfat", "Photos"},
