@@ -114,15 +114,18 @@ static double contrast(const QColor &a, const QColor &b)
 }
 
 // `tailscale status --json`, trimmed to what the Tailscale plugin reads, for
-// a made-up tailnet: three desktops online, one offline, and a phone.
+// a made-up tailnet: three desktops online, one offline, one expired, one
+// sharee, and a phone.
 static QByteArray tailnet()
 {
-    return R"({"Peer":{
+    return R"({"BackendState":"Running","Self":{"Online":true},"Peer":{
         "a":{"HostName":"studio","DNSName":"studio.example.ts.net.","OS":"linux","Online":true},
         "b":{"HostName":"nas","DNSName":"nas.example.ts.net.","OS":"linux","Online":false},
         "c":{"HostName":"Conference-Room","DNSName":"conference-room.example.ts.net.","OS":"macOS","Online":true},
         "d":{"HostName":"phone","DNSName":"phone.example.ts.net.","OS":"android","Online":true},
-        "e":{"HostName":"build","DNSName":"build.example.ts.net.","OS":"windows","Online":true}}})";
+        "e":{"HostName":"build","DNSName":"build.example.ts.net.","OS":"windows","Online":true},
+        "f":{"HostName":"old-laptop","DNSName":"old-laptop.example.ts.net.","OS":"linux","Online":true,"Expired":true},
+        "g":{"HostName":"guest","DNSName":"guest.example.ts.net.","OS":"macOS","Online":true,"ShareeNode":true}}})";
 }
 
 // udisks stood in for: the disks it lists, and each call made to it, in
@@ -7402,8 +7405,8 @@ private slots:
         QVERIFY2(run.ok(), qPrintable(run.lastError));
         const auto output = Plugins::parseOutput(run.out);
         QVERIFY(output);
-        // Offline machines and phones are left out; the rest go by name,
-        // whatever their case.
+        // Offline, expired, and sharee machines and phones are left out; the
+        // rest go by name, whatever their case.
         QStringList names;
         for (const auto &item : output->items)
             names << item.name;
@@ -7446,6 +7449,103 @@ private slots:
         QVERIFY(!failed.ok());
         const QJsonValue error = QJsonDocument::fromJson(failed.out).object().value("error");
         QCOMPARE(Plugins::text(plugin, error), QString("Couldn't send to offline: no such peer: offline"));
+    }
+
+    void tailscalePluginFiltersTargetsAndRequiresOnlineTailnet()
+    {
+        QTemporaryDir dir;
+        const QString pluginsDir = dir.filePath("plugins");
+        QDir().mkpath(pluginsDir);
+        QVERIFY(QProcess::execute("cp", {"-r", bundled() + "/tailscale", pluginsDir}) == 0);
+        const QString file = dir.filePath("notes.txt");
+        write(file, "hello");
+        const QString statusFile = dir.filePath("status.json");
+        const QString failFile = dir.filePath("fail");
+        write(statusFile, tailnet());
+        const QString bin = binWith(dir.filePath("bin"), {{"tailscale",
+            "#!/bin/sh\n"
+            "if [ -f '" + failFile.toUtf8() + "' ]; then\n"
+            "  cat '" + statusFile.toUtf8() + "'\n"
+            "  echo 'failed to connect to local tailscaled' >&2\n"
+            "  exit 1\n"
+            "fi\n"
+            "cat '" + statusFile.toUtf8() + "'\n"}});
+        const auto path = pathAt(bin);
+        const auto plugin = bundledPlugin("tailscale");
+        QCOMPARE(plugin.id, QString("tailscale"));
+
+        Plugins plugins("en", {pluginsDir}, dir.filePath("folio.conf"));
+        auto viewNames = [&] {
+            QStringList names;
+            for (const QVariant &v : plugins.views().value("plugin:tailscale").toMap().value("items").toList())
+                names << v.toMap().value("name").toString();
+            return names;
+        };
+        auto taildropTargets = [&] {
+            QStringList names;
+            for (const QVariant &v : plugins.actionsFor({file})) {
+                const QVariantMap action = v.toMap();
+                if (action.value("plugin").toString() == "tailscale" && action.value("id").toString() == "taildrop"
+                    && action.value("menu").toString() == "share") {
+                    for (const QVariant &t : action.value("targets").toList())
+                        names << t.toMap().value("name").toString();
+                }
+            }
+            return names;
+        };
+
+        // Running, online tailnet: offline, expired, sharee, and phone peers
+        // are excluded from both the Tailnet view and Share -> Taildrop.
+        const QStringList expected{"build", "Conference-Room", "studio"};
+        QTRY_COMPARE(viewNames(), expected);
+        QCOMPARE(taildropTargets(), expected);
+
+        // Stopped tailnet with stale Peer.Online == true emits zero items, so
+        // Taildrop drops stale targets.
+        const QByteArray stalePeer = R"("Peer":{"a":{"HostName":"studio","DNSName":"studio.example.ts.net.","OS":"linux","Online":true}})";
+        write(statusFile, R"({"BackendState":"Stopped","Self":{"Online":true},)" + stalePeer + "}");
+        {
+            const Plugins::Run run = runBundled(plugin, plugin.poll, bin, dir.path());
+            QVERIFY2(run.ok(), qPrintable(run.lastError));
+            const auto output = Plugins::parseOutput(run.out);
+            QVERIFY(output && output->items.isEmpty());
+        }
+        plugins.refresh();
+        QTRY_VERIFY(viewNames().isEmpty());
+        QVERIFY(plugins.actionsFor({file}).isEmpty());
+
+        // Restore online state, then test Self.Online == false.
+        write(statusFile, tailnet());
+        plugins.refresh();
+        QTRY_COMPARE(viewNames(), expected);
+
+        write(statusFile, R"({"BackendState":"Running","Self":{"Online":false},)" + stalePeer + "}");
+        {
+            const Plugins::Run run = runBundled(plugin, plugin.poll, bin, dir.path());
+            QVERIFY2(run.ok(), qPrintable(run.lastError));
+            const auto output = Plugins::parseOutput(run.out);
+            QVERIFY(output && output->items.isEmpty());
+        }
+        plugins.refresh();
+        QTRY_VERIFY(viewNames().isEmpty());
+        QVERIFY(plugins.actionsFor({file}).isEmpty());
+
+        // Restore online state, then make `tailscale status --json` exit
+        // non-zero even if it printed stale JSON on stdout: poll fails cleanly.
+        write(statusFile, tailnet());
+        plugins.refresh();
+        QTRY_COMPARE(viewNames(), expected);
+
+        write(failFile, "1");
+        {
+            const Plugins::Run run = runBundled(plugin, plugin.poll, bin, dir.path());
+            QVERIFY(!run.ok());
+            QCOMPARE(run.code, 1);
+            QCOMPARE(run.lastError, QString("failed to connect to local tailscaled"));
+        }
+        plugins.refresh();
+        QTRY_VERIFY(viewNames().isEmpty());
+        QVERIFY(plugins.actionsFor({file}).isEmpty());
     }
 
     void dropboxPluginMarksItsFolder()
