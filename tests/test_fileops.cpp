@@ -1446,6 +1446,119 @@ private slots:
         QCOMPARE(done.takeFirst().at(1).toString(), QString("Untitled Folder 2"));
     }
 
+    void folderSkipsLossyNonUtf8FilenameAliases()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QByteArray raw = QFile::encodeName(dir.filePath("victim-")) + '\xff';
+        const QString valid = dir.filePath("victim-\uFFFD");
+        QCOMPARE(::mkdir(raw.constData(), 0700), 0);
+        const auto cleanup = qScopeGuard([&] { ::rmdir(raw.constData()); });
+        write(valid, "valid sentinel");
+
+        FolderModel model;
+        QSignalSpy loaded(&model, &FolderModel::loaded);
+        model.setPath(dir.path());
+        QVERIFY(loaded.wait(3000));
+        QCOMPARE(model.count(), 1);
+        const QString path = model.get(0).value("path").toString();
+        QCOMPARE(path, valid);
+        model.selectOnly(0);
+        const auto selected = model.selectedPaths();
+        QCOMPARE(selected, QStringList({valid}));
+        QVERIFY(FileOps().rename(selected.first(), "renamed").isEmpty());
+        QFile renamed(dir.filePath("renamed"));
+        QVERIFY(renamed.open(QIODevice::ReadOnly));
+        QCOMPARE(renamed.readAll(), QByteArray("valid sentinel"));
+        struct stat st{};
+        QCOMPARE(::lstat(raw.constData(), &st), 0);
+        QVERIFY(S_ISDIR(st.st_mode));
+    }
+
+    void folderKeepsLeadingBomInValidFilenamePaths()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString withBom = dir.filePath(QStringLiteral("\uFEFFname"));
+        const QString plain = dir.filePath("name");
+        const auto cleanup = qScopeGuard([&] { QFile::remove(withBom); });
+        write(withBom, "with BOM");
+        write(plain, "plain");
+        QVERIFY(QFile::exists(withBom));
+        QVERIFY(withBom != plain);
+        QStringList paths;
+        for (const auto &entry : FolderModel::list(dir.path(), false, "name", nullptr))
+            paths << entry.path;
+        QCOMPARE(paths.size(), 2);
+        QVERIFY(paths.contains(withBom));
+        QVERIFY(paths.contains(plain));
+    }
+
+    void folderSearchDoesNotDescendThroughFilenameAliases()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QByteArray raw = QFile::encodeName(dir.filePath("parent-")) + '\xff';
+        const QString valid = dir.filePath("parent-\uFFFD");
+        QCOMPARE(::mkdir(raw.constData(), 0700), 0);
+        const auto cleanup = qScopeGuard([&] { ::rmdir(raw.constData()); });
+        QVERIFY(QDir().mkdir(valid));
+        write(valid + "/expected.txt", "valid sentinel");
+
+        const auto matches = FolderModel::search(dir.path(), "expected", false, "name");
+        QCOMPARE(matches.size(), 1);
+        QCOMPARE(matches.first().path, valid + "/expected.txt");
+        const auto parents = FolderModel::search(dir.path(), "parent", false, "name");
+        QCOMPARE(parents.size(), 1);
+        QCOMPARE(parents.first().path, valid);
+    }
+
+    void folderPeekUsesOnlyExactPicturePaths()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QByteArray raw = QFile::encodeName(dir.filePath("a-")) + "\xff.png";
+        QCOMPARE(::mkdir(raw.constData(), 0700), 0);
+        const auto cleanup = qScopeGuard([&] { ::rmdir(raw.constData()); });
+        const QString valid = dir.filePath("a-\uFFFD.png");
+        write(valid, "x");
+        write(dir.filePath("b.png"), "x");
+
+        FolderModel::Entry entry;
+        entry.path = dir.path();
+        FolderModel::summarize(entry, false);
+        QCOMPARE(entry.itemCount, 2);
+        QCOMPARE(entry.peek, QStringList({valid, dir.filePath("b.png")}));
+        QCOMPARE(FolderModel::itemCount(dir.path(), false), 2);
+    }
+
+    void recentsDoNotResolveInvalidFilenameBytesToAnotherFile()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString valid = dir.filePath("victim-\uFFFD.txt");
+        write(valid, "x");
+        write(dir.filePath("ordinary.txt"), "x");
+        write(dir.filePath("local.txt"), "x");
+        const QByteArray url = QUrl::fromLocalFile(dir.path()).toEncoded();
+        const QByteArray encodedPath = QUrl::fromLocalFile(dir.path()).path(QUrl::FullyEncoded).toLatin1();
+        const QString xbel = dir.filePath("recently-used.xbel");
+        write(xbel, "<xbel>"
+                    "<bookmark href=\"file://tmp\" modified=\"2026-03-02T00:00:00Z\"/>"
+                    "<bookmark href=\"" + url + "/victim-%FF.txt\" modified=\"2026-03-01T00:00:00Z\"/>"
+                    "<bookmark href=\"" + url + "/ordinary.txt%00ignored\" modified=\"2026-02-15T00:00:00Z\"/>"
+                    "<bookmark href=\"" + url + "/ordinary.txt\" modified=\"2026-02-01T00:00:00Z\"/>"
+                    "<bookmark href=\"file://localhost" + encodedPath + "/local.txt\" modified=\"2026-01-15T00:00:00Z\"/>"
+                    "<bookmark href=\"" + url + "/victim-%EF%BF%BD.txt\" modified=\"2026-01-01T00:00:00Z\"/>"
+                    "</xbel>");
+
+        const auto entries = FolderModel::listRecent(xbel, false);
+        QCOMPARE(entries.size(), 3);
+        QCOMPARE(entries.at(0).path, dir.filePath("ordinary.txt"));
+        QCOMPARE(entries.at(1).path, dir.filePath("local.txt"));
+        QCOMPARE(entries.at(2).path, valid);
+    }
+
     void recentsReadGtkRecentFiles()
     {
         QTemporaryDir dir;
