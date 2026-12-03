@@ -840,6 +840,83 @@ private slots:
         QVERIFY(QFile::exists(dir.filePath("img.jpg")));
     }
 
+    void fileOpsMoveAcrossDrivesPreservesModifiedTime()
+    {
+        const auto other = elsewhere();
+        if (!other)
+            QSKIP("Needs a second drive.");
+
+        const auto setMtime = [](const QString &path, time_t sec) {
+            const timespec times[2] = {{0, UTIME_OMIT}, {sec, 0}};
+            return ::utimensat(AT_FDCWD, QFile::encodeName(path).constData(), times, AT_SYMLINK_NOFOLLOW) == 0;
+        };
+        const auto mtime = [](const QString &path) {
+            struct stat st{};
+            return ::lstat(QFile::encodeName(path).constData(), &st) == 0 ? st.st_mtim.tv_sec : time_t(-1);
+        };
+
+        QTemporaryDir from;
+        const QString file = from.filePath("notes.txt");
+        const QString folder = from.filePath("album");
+        const QString nested = folder + "/photo.txt";
+        const QString target = from.filePath("target.txt");
+        const QString link = from.filePath("shortcut");
+        QVERIFY(QDir().mkpath(folder));
+        write(file, "notes");
+        write(nested, "photo");
+        write(target, "linked");
+        QVERIFY(QFile::link(target, link));
+
+        constexpr time_t fileTime = 981173106;
+        constexpr time_t dirTime = 1000000000;
+        constexpr time_t linkTime = 990000000;
+        constexpr time_t targetTime = 970000000;
+        QVERIFY(setMtime(file, fileTime));
+        QVERIFY(setMtime(nested, fileTime));
+        QVERIFY(setMtime(folder, dirTime));
+        QVERIFY(setMtime(target, targetTime));
+        QVERIFY(setMtime(link, linkTime));
+
+        // Copying across drives leaves fresh modification times.
+        const QString copyDest = other->filePath("copy-dest");
+        QVERIFY(QDir().mkpath(copyDest));
+        QString error;
+        QCOMPARE(FileOps::transfer({file, folder, link}, copyDest, FileOps::Copy, &error),
+                 QStringList({"notes.txt", "album", "shortcut"}));
+        QVERIFY2(error.isEmpty(), qPrintable(error));
+        QVERIFY(mtime(copyDest + "/notes.txt") > fileTime);
+        QVERIFY(mtime(copyDest + "/album/photo.txt") > fileTime);
+        QVERIFY(mtime(copyDest + "/album") > dirTime);
+        QVERIFY(mtime(copyDest + "/shortcut") > linkTime);
+        QCOMPARE(mtime(target), targetTime);
+
+        const bool fileTimesWork = setMtime(copyDest + "/notes.txt", fileTime);
+        const bool dirTimesWork = setMtime(copyDest + "/album", dirTime);
+        const bool linkTimesWork = setMtime(copyDest + "/shortcut", linkTime);
+
+        // Moving across drives keeps modification times where the drive allows it.
+        const QString moveDest = other->filePath("move-dest");
+        QVERIFY(QDir().mkpath(moveDest));
+        QCOMPARE(FileOps::transfer({file, folder, link}, moveDest, FileOps::Move, &error),
+                 QStringList({"notes.txt", "album", "shortcut"}));
+        QVERIFY2(error.isEmpty(), qPrintable(error));
+        QVERIFY(!QFileInfo::exists(file));
+        QVERIFY(!QFileInfo::exists(folder));
+        QVERIFY(!QFileInfo(link).isSymLink());
+        QCOMPARE(contents(moveDest + "/notes.txt"), QByteArray("notes"));
+        QCOMPARE(contents(moveDest + "/album/photo.txt"), QByteArray("photo"));
+        QCOMPARE(QFileInfo(moveDest + "/shortcut").symLinkTarget(), target);
+        QCOMPARE(mtime(target), targetTime);
+        if (fileTimesWork) {
+            QCOMPARE(mtime(moveDest + "/notes.txt"), fileTime);
+            QCOMPARE(mtime(moveDest + "/album/photo.txt"), fileTime);
+        }
+        if (dirTimesWork)
+            QCOMPARE(mtime(moveDest + "/album"), dirTime);
+        if (linkTimesWork)
+            QCOMPARE(mtime(moveDest + "/shortcut"), linkTime);
+    }
+
     void fileOpsCopyAndMove()
     {
         QTemporaryDir from, to;
