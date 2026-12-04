@@ -661,6 +661,122 @@ private slots:
         QCOMPARE(FileOps::foldHandlerRepeats({other, writer, twin}), QVariantList({other, writer, twin}));
     }
 
+    void fileOpsAllAppsListsLaunchableFileHandlers()
+    {
+        // GLib caches XDG_DATA_HOME/XDG_DATA_DIRS once per process, so run the
+        // assertions in a child copy of this test binary with an isolated XDG
+        // tree containing only synthetic .desktop entries.
+        const QString isolatedDir = qEnvironmentVariable("FOLIO_TEST_ALL_APPS_DIR");
+        if (isolatedDir.isEmpty()) {
+            QTemporaryDir dir;
+            QVERIFY(dir.isValid());
+            const QString home = dir.filePath("home");
+            const QString config = dir.filePath("config");
+            const QString dataHome = dir.filePath("data-home");
+            const QString dataSys = dir.filePath("data-sys");
+            const QString bin = dir.filePath("bin");
+            for (const QString &sub : {home + "/.local/state/omarchy/defaults", config,
+                                       dataHome + "/applications", dataSys + "/applications", bin})
+                QVERIFY(QDir().mkpath(sub));
+            for (const char *exe : {"tool", "nvim"}) {
+                const QString p = bin + "/" + exe;
+                write(p, "#!/bin/sh\n");
+                QVERIFY(QFile::setPermissions(p, QFile::ReadOwner | QFile::ExeOwner));
+            }
+            write(home + "/.local/state/omarchy/defaults/editor", "nvim\n");
+            write(dir.filePath("note.txt"), "hello\n");
+
+            const QString tool = bin + "/tool";
+            const QString nvim = bin + "/nvim";
+            const auto desktop = [&](const QString &base, const QString &id, const QString &body) {
+                write(base + "/applications/" + id, "[Desktop Entry]\nType=Application\n" + body.toUtf8());
+            };
+            desktop(dataSys, "omarchy-launch-editor.desktop",
+                    "Name=Editor\nNoDisplay=true\nExec=" + tool + " %F\nMimeType=text/plain;\n");
+            desktop(dataSys, "nvim.desktop",
+                    "Name=Neovim\nExec=" + nvim + " %F\nMimeType=text/plain;\n");
+            desktop(dataSys, "file-one.desktop", "Name=Alpha File\nExec=" + tool + " %f\n");
+            desktop(dataSys, "files-many.desktop", "Name=Beta Files\nExec=" + tool + " %F\n");
+            desktop(dataSys, "uri-one.desktop", "Name=Gamma URI\nExec=" + tool + " %u\n");
+            desktop(dataSys, "uris-many.desktop", "Name=Delta URIs\nExec=" + tool + " %U\n");
+            desktop(dataSys, "no-args.desktop", "Name=Calculator\nExec=" + tool + "\n");
+            desktop(dataSys, "nodisplay.desktop", "Name=Secret Tool\nExec=" + tool + " %f\nNoDisplay=true\n");
+            desktop(dataSys, "hidden.desktop", "Name=Removed Tool\nExec=" + tool + " %f\nHidden=true\n");
+            desktop(dataSys, "dupe.desktop", "Name=System Dupe\nExec=" + tool + " %f\n");
+            desktop(dataHome, "dupe.desktop", "Name=User Dupe\nExec=" + tool + " %f\n");
+            desktop(dataSys, "claimed.desktop",
+                    "Name=Zeta Claimed\nExec=" + tool + " %f\nMimeType=text/plain;\n");
+            desktop(dataSys, "claimed-mid.desktop",
+                    "Name=Middle Claimed\nExec=" + tool + " %f\nMimeType=text/plain;\n");
+            // Put claimed.desktop first in mimeinfo.cache (and out of alphabetical
+            // order before claimed-mid.desktop) so the configured default in
+            // mimeapps.list differs from the fallback and sorting is exercised.
+            write(dataSys + "/applications/mimeinfo.cache",
+                  "[MIME Cache]\ntext/plain=claimed.desktop;claimed-mid.desktop;omarchy-launch-editor.desktop;nvim.desktop;\n");
+            // FolioTestBase::init() replaces XDG_CONFIG_HOME per slot, so place
+            // mimeapps.list under XDG_DATA_HOME/applications/ where GIO reads it.
+            write(dataHome + "/applications/mimeapps.list",
+                  "[Default Applications]\ntext/plain=omarchy-launch-editor.desktop;\n");
+
+            QProcess proc;
+            QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+            env.insert("HOME", home);
+            env.insert("PATH", bin);
+            env.insert("XDG_CONFIG_HOME", config);
+            env.insert("XDG_DATA_HOME", dataHome);
+            env.insert("XDG_DATA_DIRS", dataSys);
+            env.insert("FOLIO_TEST_ALL_APPS_DIR", dir.path());
+            env.insert("QT_QPA_PLATFORM", "offscreen");
+            env.insert("QT_QPA_PLATFORMTHEME", "generic");
+            proc.setProcessEnvironment(env);
+            proc.start(QCoreApplication::applicationFilePath(), {"fileOpsAllAppsListsLaunchableFileHandlers"});
+            QVERIFY2(proc.waitForFinished(10000), "isolated allApps child timed out");
+            const QByteArray out = proc.readAllStandardOutput() + proc.readAllStandardError();
+            QCOMPARE(proc.exitStatus(), QProcess::NormalExit);
+            QVERIFY2(proc.exitCode() == 0, out.constData());
+            return;
+        }
+
+        const auto namesOf = [](const QVariantList &list) {
+            QStringList out;
+            for (const QVariant &v : list)
+                out << v.toMap().value("name").toString();
+            return out;
+        };
+        const auto idsOf = [](const QVariantList &list) {
+            QStringList out;
+            for (const QVariant &v : list)
+                out << v.toMap().value("id").toString();
+            return out;
+        };
+
+        FileOps ops;
+        // Plain allApps(): includes %f/%F/%u/%U, excludes NoDisplay/Hidden and
+        // non-file apps, deduplicates across XDG_DATA_HOME/XDG_DATA_DIRS, sorted.
+        const QVariantList base = ops.allApps();
+        QCOMPARE(namesOf(base), QStringList({"Alpha File", "Beta Files", "Delta URIs", "Gamma URI",
+                                             "Middle Claimed", "Neovim", "User Dupe", "Zeta Claimed"}));
+        QCOMPARE(idsOf(base), QStringList({"file-one.desktop", "files-many.desktop", "uris-many.desktop",
+                                           "uri-one.desktop", "claimed-mid.desktop", "nvim.desktop",
+                                           "dupe.desktop", "claimed.desktop"}));
+
+        // Combined allApps(path, mime): default on top, then other apps claiming
+        // the type sorted by name, followed by remaining apps by name, folding
+        // Neovim into Omarchy's default editor handler instead of listing it twice.
+        const QString note = QDir(isolatedDir).filePath("note.txt");
+        const QVariantList forText = ops.allApps(note, "text/plain");
+        QCOMPARE(namesOf(forText), QStringList({"Neovim", "Middle Claimed", "Zeta Claimed", "Alpha File",
+                                                "Beta Files", "Delta URIs", "Gamma URI", "User Dupe"}));
+        QCOMPARE(idsOf(forText), QStringList({"omarchy-launch-editor.desktop", "claimed-mid.desktop",
+                                              "claimed.desktop", "file-one.desktop", "files-many.desktop",
+                                              "uris-many.desktop", "uri-one.desktop", "dupe.desktop"}));
+        QVERIFY(forText.first().toMap().value("isDefault").toBool());
+        QVERIFY(!forText.at(1).toMap().value("isDefault").toBool());
+
+        // For an unclaimed type with no default, every visible file handler stays.
+        QCOMPARE(idsOf(ops.allApps(note, "application/octet-stream")), idsOf(base));
+    }
+
     void fileOpsMakesFilesExecutable()
     {
         // Run is allowed for whoever may read, and taken away from
