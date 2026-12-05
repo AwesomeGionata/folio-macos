@@ -4224,27 +4224,38 @@ private slots:
         const QVariantList groups = host.root->property("groups").toList();
         bool foundHomeEnd = false;
         bool foundAltD = false;
+        bool foundSortOrder = false;
+        bool foundFoldersFirst = false;
         for (const QVariant &entry : groups) {
             const QVariantMap group = entry.toMap();
-            if (group.value("title").toString() != QStringLiteral("Moving around"))
-                continue;
+            const QString title = group.value("title").toString();
             for (const QVariant &rowVar : group.value("shortcuts").toList()) {
                 const QVariantList row = rowVar.toList();
                 const QString label = row.value(0).toString();
                 const QVariantList ways = row.value(1).toList();
-                if (label == QStringLiteral("First or last item")) {
+                if (title == QStringLiteral("Moving around") && label == QStringLiteral("First or last item")) {
                     const QVariantList expected{QVariantList{"Home"}, QVariantList{"End"}};
                     QCOMPARE(ways, expected);
                     foundHomeEnd = true;
-                } else if (label == QStringLiteral("Type a path or a server's address")) {
+                } else if (title == QStringLiteral("Moving around") && label == QStringLiteral("Type a path or a server's address")) {
                     const QVariantList expected{QVariantList{"Ctrl", "L"}, QVariantList{"Alt", "D"}};
                     QCOMPARE(ways, expected);
                     foundAltD = true;
+                } else if (title == QStringLiteral("View") && label == QStringLiteral("Next or previous sort order")) {
+                    const QVariantList expected{QVariantList{"Ctrl", "S"}, QVariantList{"Ctrl", "Shift", "S"}};
+                    QCOMPARE(ways, expected);
+                    foundSortOrder = true;
+                } else if (title == QStringLiteral("View") && label == QStringLiteral("Folders first")) {
+                    const QVariantList expected{QVariantList{"Ctrl", "Alt", "S"}};
+                    QCOMPARE(ways, expected);
+                    foundFoldersFirst = true;
                 }
             }
         }
         QVERIFY(foundHomeEnd);
         QVERIFY(foundAltD);
+        QVERIFY(foundSortOrder);
+        QVERIFY(foundFoldersFirst);
     }
 
     void folioCheckBoxAndCheckedMenuItemsWorkConsistently()
@@ -5332,6 +5343,145 @@ private slots:
         QTRY_VERIFY(f.pane->property("fileKeys").toBool());
     }
 
+    void typingNarrowsTheFolderInEveryView()
+    {
+        for (const QString &mode : {QStringLiteral("list"), QStringLiteral("grid"), QStringLiteral("columns")}) {
+            QTemporaryDir dir;
+            QVERIFY(QDir(dir.path()).mkpath("Projects"));
+            write(dir.filePath("budget.ods"), "x");
+            write(dir.filePath("poem.md"), "x");
+            write(dir.filePath("plan.txt"), "x");
+
+            FolioWindowFixture f(dir.path(), dir.path(), mode, QSize(1000, 640), 4);
+            QVERIFY2(f.ready, qPrintable(mode));
+            FolderModel *m = f.backend->folder();
+            QQuickItem *pathBar = findVisibleItem(f.pane, [](QQuickItem *item) {
+                return item->metaObject()->indexOfMethod("narrowBy(QVariant)") >= 0;
+            });
+            QVERIFY(pathBar);
+            QMetaObject::invokeMethod(f.pane, "focusView");
+            QTRY_VERIFY(f.pane->property("keys").toBool());
+
+            // The first letter narrows the folder at once, and the typing goes on in the field.
+            typeText(f.window, QStringLiteral("p"));
+            QTRY_COMPARE(m->narrow(), QStringLiteral("p"));
+            QCOMPARE(m->count(), 3);
+            QVERIFY(pathBar->property("searchFocused").toBool());
+            typeText(f.window, QStringLiteral("La"));
+            QTRY_COMPARE(m->narrow(), QStringLiteral("pLa"));
+            QCOMPARE(m->count(), 1);
+            QCOMPARE(m->get(0).value("name").toString(), QStringLiteral("plan.txt"));
+            QCOMPARE(m->query(), QString());
+
+            // ↓ goes to the matches, the narrowing kept, with the cursor on the first.
+            QTest::keyClick(f.window, Qt::Key_Down);
+            QTRY_VERIFY(f.pane->property("keys").toBool());
+            QCOMPARE(m->narrow(), QStringLiteral("pLa"));
+            QTRY_COMPARE(f.pane->property("currentIndex").toInt(), 0);
+            QCOMPARE(m->selectedPaths(), QStringList{dir.filePath("plan.txt")});
+
+            // Typing again over the files goes on where the narrowing left off.
+            typeText(f.window, QStringLiteral("n"));
+            QTRY_COMPARE(m->narrow(), QStringLiteral("pLan"));
+            QVERIFY(pathBar->property("searchFocused").toBool());
+
+            // Escape ends it, and the cursor stays on the item it was on.
+            QTest::keyClick(f.window, Qt::Key_Escape);
+            QTRY_COMPARE(m->narrow(), QString());
+            QTRY_COMPARE(m->count(), 4);
+            QTRY_VERIFY(f.pane->property("keys").toBool());
+            QCOMPARE(m->selectedPaths(), QStringList{dir.filePath("plan.txt")});
+
+            // A / typed while narrowing searches every folder below for the same text
+            // (whether pressed from the field or from the files after ↓).
+            write(dir.filePath("Projects/plan b.txt"), "x");
+            typeText(f.window, QStringLiteral("plan"));
+            QTRY_COMPARE(m->narrow(), QStringLiteral("plan"));
+            QTest::keyClick(f.window, Qt::Key_Down);
+            QTRY_VERIFY(f.pane->property("keys").toBool());
+            typeText(f.window, QStringLiteral("/"));
+            QTRY_COMPARE(m->query(), QStringLiteral("plan"));
+            QCOMPARE(m->narrow(), QString());
+            QVERIFY(pathBar->property("searchFocused").toBool());
+            QQuickItem *searchField = findVisibleItem(pathBar, [](QQuickItem *item) {
+                return item->inherits("QQuickTextInput") && item->hasActiveFocus();
+            });
+            QVERIFY(searchField);
+            QCOMPARE(searchField->property("text").toString(), QStringLiteral("plan"));
+            QTRY_COMPARE(m->count(), 2);
+            QTest::keyClick(f.window, Qt::Key_Escape);
+            QTRY_COMPARE(m->query(), QString());
+            QTRY_COMPARE(m->count(), 4);
+
+            // Typing / directly in the narrowing field also promotes it to a search below.
+            typeText(f.window, QStringLiteral("plan"));
+            QTRY_COMPARE(m->narrow(), QStringLiteral("plan"));
+            typeText(f.window, QStringLiteral("/"));
+            QTRY_COMPARE(m->query(), QStringLiteral("plan"));
+            QCOMPARE(m->narrow(), QString());
+            QTRY_COMPARE(m->count(), 2);
+            QTest::keyClick(f.window, Qt::Key_Escape);
+            QTRY_COMPARE(m->query(), QString());
+            QTRY_COMPARE(m->count(), 4);
+
+            // Enter opens the first match: into a folder, which ends the narrowing.
+            typeText(f.window, QStringLiteral("proj"));
+            QTRY_COMPARE(m->count(), 1);
+            QTest::keyClick(f.window, Qt::Key_Return);
+            QTRY_COMPARE(f.backend->path(), dir.filePath("Projects"));
+            QCOMPARE(m->narrow(), QString());
+            QTRY_COMPARE(m->count(), 1);
+            QTRY_VERIFY(f.pane->property("keys").toBool());
+            QVERIFY(!pathBar->property("searching").toBool());
+            QTest::keyClick(f.window, Qt::Key_Backspace);
+            QTRY_COMPARE(f.backend->path(), dir.path());
+            QTRY_COMPARE(m->count(), 4);
+
+            // Going to another folder while typing (Alt+← works from the
+            // field, back into Projects here) ends the filter: nothing typed for this folder is left
+            // to filter the next one.
+            typeText(f.window, QStringLiteral("pl"));
+            QTRY_COMPARE(m->narrow(), QStringLiteral("pl"));
+            QVERIFY(pathBar->property("searchFocused").toBool());
+            QTest::keyClick(f.window, Qt::Key_Left, Qt::AltModifier);
+            QTRY_COMPARE(f.backend->path(), dir.filePath("Projects"));
+            QCOMPARE(m->narrow(), QString());
+            QVERIFY(!pathBar->property("narrowing").toBool());
+            QTRY_VERIFY(!pathBar->property("searching").toBool());
+            QTRY_VERIFY(f.pane->property("keys").toBool());
+            QTRY_COMPARE(m->count(), 1);
+            typeText(f.window, QStringLiteral("b"));
+            QTRY_COMPARE(m->narrow(), QStringLiteral("b"));
+            QCOMPARE(m->count(), 1);
+            QTest::keyClick(f.window, Qt::Key_Escape);
+            QTRY_COMPARE(m->narrow(), QString());
+            QTRY_VERIFY(f.pane->property("keys").toBool());
+            QTest::keyClick(f.window, Qt::Key_Backspace);
+            QTRY_COMPARE(f.backend->path(), dir.path());
+            QTRY_COMPARE(m->count(), 4);
+
+            // Q is a letter too: it narrows, shows a no-matches placeholder (even
+            // in columns), keeps the window open, and Escape restores the prior item.
+            QMetaObject::invokeMethod(f.pane, "focusView");
+            QTRY_VERIFY(f.pane->property("keys").toBool());
+            const QStringList beforeQ = m->selectedPaths();
+            QVERIFY(!beforeQ.isEmpty());
+            typeText(f.window, QStringLiteral("q"));
+            QTRY_COMPARE(m->narrow(), QStringLiteral("q"));
+            QCOMPARE(m->count(), 0);
+            QVERIFY(f.window->isVisible());
+            const QString expectedEmpty = mode == QStringLiteral("columns")
+                ? QStringLiteral("No matches")
+                : QStringLiteral("Nothing matches \u201cq\u201d");
+            QTRY_VERIFY2(findVisibleItem(f.pane, [&](QQuickItem *item) {
+                return item->property("text").toString() == expectedEmpty;
+            }) != nullptr, qPrintable(mode + ": missing " + expectedEmpty));
+            QTest::keyClick(f.window, Qt::Key_Escape);
+            QTRY_COMPARE(m->narrow(), QString());
+            QCOMPARE(m->selectedPaths(), beforeQ);
+        }
+    }
+
     void viewButtonsSortMenuAndKeyboardOrdering()
     {
         QTemporaryDir dir;
@@ -5474,7 +5624,7 @@ private slots:
         chooseFromMenu(0, QStringLiteral("name"), QStringLiteral("sort-name"), QStringLiteral("Sorted by name"));
         QTRY_COMPARE(folderNames(), (QStringList{"alpha.txt", "beta.png", "gamma.txt", "zdir"}));
 
-        // 3. Keyboard sort stepping: S steps forward, Shift+S steps backward.
+        // 3. Keyboard sort stepping: Ctrl+S steps forward, Ctrl+Shift+S steps backward.
         QMetaObject::invokeMethod(f.pane, "focusView");
         QTRY_VERIFY(f.pane->property("keys").toBool());
         const QList<QPair<QString, QString>> cycle{
@@ -5485,13 +5635,26 @@ private slots:
             {QStringLiteral("name"), QStringLiteral("sort-name")},
         };
         for (const auto &[mode, glyph] : cycle) {
-            QTest::keyClick(f.window, Qt::Key_S);
+            QTest::keyClick(f.window, Qt::Key_S, Qt::ControlModifier);
             QTRY_COMPARE(f.backend->folder()->sortMode(), mode);
             QCOMPARE(sortBtn->property("glyph").toString(), glyph);
         }
-        QTest::keyClick(f.window, Qt::Key_S, Qt::ShiftModifier);
+        QTest::keyClick(f.window, Qt::Key_S, Qt::ControlModifier | Qt::ShiftModifier);
         QTRY_COMPARE(f.backend->folder()->sortMode(), QStringLiteral("size"));
         QCOMPARE(sortBtn->property("glyph").toString(), QStringLiteral("sort-size"));
+        // S alone is a letter like any other: it's typed, and narrows the folder.
+        typeText(f.window, QStringLiteral("s"));
+        QTRY_COMPARE(f.backend->folder()->narrow(), QStringLiteral("s"));
+        QCOMPARE(f.backend->folder()->sortMode(), QStringLiteral("size"));
+        // Ctrl+S still steps sort while the filter bar has focus (viewKeys).
+        QTest::keyClick(f.window, Qt::Key_S, Qt::ControlModifier);
+        QTRY_COMPARE(f.backend->folder()->sortMode(), QStringLiteral("name"));
+        QTest::keyClick(f.window, Qt::Key_S, Qt::ControlModifier | Qt::ShiftModifier);
+        QTRY_COMPARE(f.backend->folder()->sortMode(), QStringLiteral("size"));
+        QTest::keyClick(f.window, Qt::Key_Escape);
+        QTRY_COMPARE(f.backend->folder()->narrow(), QString());
+        QMetaObject::invokeMethod(f.pane, "focusView");
+        QTRY_VERIFY(f.pane->property("keys").toBool());
 
         // 4. Opening SortMenu while editing the path (Ctrl+L) dismisses path editing first
         //    so PathBar's focus-loss handler cannot steal focus out from under the menu.
@@ -5508,19 +5671,22 @@ private slots:
         QTRY_VERIFY(!sortMenu->property("visible").toBool());
         QTRY_COMPARE(f.backend->folder()->sortMode(), QStringLiteral("name"));
 
-        // Ctrl+S directly toggles "Folders first" from the keyboard, and is
-        // blocked while a modal overlay (HelpOverlay) is open.
-        QTest::keyClick(f.window, Qt::Key_S, Qt::ControlModifier);
+        // Ctrl+Alt+S directly toggles "Folders first" from the keyboard, and
+        // sort/folders-first shortcuts are blocked while HelpOverlay is open.
+        QTest::keyClick(f.window, Qt::Key_S, Qt::ControlModifier | Qt::AltModifier);
         QTRY_VERIFY(f.backend->foldersFirst());
         QTRY_COMPARE(folderNames(), (QStringList{"zdir", "alpha.txt", "beta.png", "gamma.txt"}));
-        QTest::keyClick(f.window, Qt::Key_S, Qt::ControlModifier);
+        QTest::keyClick(f.window, Qt::Key_S, Qt::ControlModifier | Qt::AltModifier);
         QTRY_VERIFY(!f.backend->foldersFirst());
         QTRY_COMPARE(folderNames(), (QStringList{"alpha.txt", "beta.png", "gamma.txt", "zdir"}));
 
         f.window->setProperty("helpVisible", true);
         QTRY_VERIFY(f.pane->property("modalOpen").toBool());
         QTest::keyClick(f.window, Qt::Key_S, Qt::ControlModifier);
+        QTest::keyClick(f.window, Qt::Key_S, Qt::ControlModifier | Qt::ShiftModifier);
+        QTest::keyClick(f.window, Qt::Key_S, Qt::ControlModifier | Qt::AltModifier);
         QCoreApplication::processEvents();
+        QCOMPARE(f.backend->folder()->sortMode(), QStringLiteral("name"));
         QVERIFY(!f.backend->foldersFirst());
         f.window->setProperty("helpVisible", false);
         QTRY_VERIFY(!f.pane->property("modalOpen").toBool());
