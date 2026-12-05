@@ -1,10 +1,11 @@
 #pragma once
 
 #include <QDateTime>
-#include <QTimer>
+#include <QEventLoopLocker>
 #include <QObject>
 #include <QSet>
 #include <QStringList>
+#include <QTimer>
 #include <QUrl>
 #include <QVariantList>
 #include <atomic>
@@ -29,6 +30,10 @@ class FileOps : public QObject {
     Q_PROPERTY(int cutCount READ cutCount NOTIFY clipboardChanged)
     Q_PROPERTY(QVariantMap clash READ clash NOTIFY clashChanged)
     Q_PROPERTY(QString undoName READ undoName NOTIFY historyChanged)
+    // The copies and moves waiting for the work under way to finish, each
+    // said as what it will do ("Copy a.mov to Footage"), in their order.
+    Q_PROPERTY(QStringList queue READ queue NOTIFY queuedChanged)
+    Q_PROPERTY(int queued READ queued NOTIFY queuedChanged)
     // What letting go of the files dragged over a folder would do, "Copy to
     // Pictures" or "Move to Pictures"; empty with no drag over one.
     Q_PROPERTY(QString dropHint READ dropHint NOTIFY dropHintChanged)
@@ -38,6 +43,8 @@ public:
     ~FileOps() override;
 
     QString busy() const { return m_busy; }
+    int queued() const { return int(m_queue.size()); }
+    QStringList queue() const;
     QString dropHint() const { return m_dropHint; }
     // How far the work under way has got (0..1), or -1 when there is no
     // known fraction yet (idle, measuring folders, or open-ended work).
@@ -209,7 +216,12 @@ public:
     Q_INVOKABLE void burn(const QString &image, const QString &id);
 
     // Stops the work under way at the next file; what's done stays done.
+    // What waits behind it still goes ahead: each is let go of on its own.
     Q_INVOKABLE void cancel();
+    // Lets go of the copy or move at `index` of the queue, before it starts.
+    Q_INVOKABLE void dequeue(int index);
+    // Lets go of every one that waits; the work under way carries on.
+    Q_INVOKABLE void clearQueue();
     // Deletes this once the work under way is done, for a pane that's
     // closed: what the work changes still reaches the history.
     void deleteWhenDone();
@@ -339,6 +351,7 @@ signals:
     void activateRequested();
     void clashChanged();
     void historyChanged();
+    void queuedChanged();
     void dropHintChanged();
     // A drive mounted at `root` is about to be changed: whatever shows a
     // folder on it leaves.
@@ -384,6 +397,17 @@ private:
     // Copies or moves, first asking about each name that's taken, then off
     // the UI thread, showing how far it's got meanwhile.
     void transferInBackground(const QStringList &paths, const QString &folder, Mode mode, bool releaseClipboard);
+    // The same, but with work already under way here it waits its turn
+    // rather than being refused. Returns true when started immediately,
+    // false when queued (or empty).
+    bool transferOrQueue(const QStringList &paths, const QString &folder, Mode mode, bool releaseClipboard);
+    bool canStartTransfer(const QStringList &paths, const QString &folder) const;
+    // Keeps the event loop alive while queued work waits, even if the last window closes.
+    void syncQueueLock();
+    // Wakes every pane whose queue may now be free to start.
+    static void wakeQueues();
+    // Starts the next copy or move that waited, once nothing's in its way.
+    void startQueued();
     // The drag is over, or what it was held over is gone: no hint.
     void endHover();
     void refreshDropHint();
@@ -410,6 +434,15 @@ private:
 
     QString m_busy;
     qreal m_progress = -1;
+    struct Queued {
+        QStringList paths;
+        QString folder;
+        Mode mode;
+        bool releaseClipboard;
+        QString label;
+    };
+    QList<Queued> m_queue;
+    std::optional<QEventLoopLocker> m_queueLock;
     // The drag held over a folder, for dropHint.
     QList<QUrl> m_hoverUrls;
     QString m_hoverFolder;

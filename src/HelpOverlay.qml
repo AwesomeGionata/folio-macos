@@ -71,7 +71,8 @@ Rectangle {
             [qsTr("Undo / redo"), [["Ctrl", "Z"], ["Ctrl", "Shift", "Z"]]],
             [qsTr("Pin or unpin the folder"), [["Ctrl", "P"]]],
             [qsTr("Everything else"), [["~" + qsTr("right-click")], ["Alt", "⏎"]]],
-            [qsTr("Stop the work under way"), [["Escape"]]]
+            [qsTr("Stop the work under way"), [["Escape"]]],
+            [qsTr("Clear what waits behind it"), [["Shift", "Escape"]]]
         ]},
         { title: qsTr("View"), shortcuts: [
             [qsTr("Columns, list or grid"), [["Ctrl", "1"], ["Ctrl", "2"], ["Ctrl", "3"]]],

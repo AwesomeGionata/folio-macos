@@ -83,6 +83,7 @@ FileOps::~FileOps() {
     s_everyone.removeOne(this);
     s_working -= int(m_sideWork.size());
     release();
+    wakeQueues();
 }
 
 void FileOps::deleteWhenDone() {
@@ -90,14 +91,19 @@ void FileOps::deleteWhenDone() {
     // to (an extraction placing what it unpacked) has started.
     connect(this, &FileOps::busyChanged, this, &FileOps::deleteIfDone, Qt::QueuedConnection);
     connect(this, &FileOps::jobFinished, this, &FileOps::deleteIfDone, Qt::QueuedConnection);
+    connect(this, &FileOps::queuedChanged, this, &FileOps::deleteIfDone, Qt::QueuedConnection);
     deleteIfDone();
 }
 
 void FileOps::deleteIfDone() {
     if (!m_busy.isEmpty() || !m_sideWork.isEmpty())
         return;
-    // There's no one left to answer a clash.
+    // There's no one left to answer a clash: what it asked about is let go
+    // of, and what waits behind it goes ahead, to be looked at again here
+    // as each begins and ends.
     dropClash();
+    if (!m_queue.isEmpty())
+        return;
     deleteLater();
 }
 
@@ -877,7 +883,7 @@ QStringList FileOps::transfer(const QStringList &paths, const QString &folder, M
 void FileOps::paste(const QString &folder) {
     bool cut = false;
     const QStringList paths = pathsFrom(QGuiApplication::clipboard()->mimeData(), &cut);
-    if (paths.isEmpty() || !idle())
+    if (paths.isEmpty())
         return;
     // Only Delete puts things in the trash, with the note Restore needs.
     if (!QFileInfo(folder).isDir() || inTrash(folder)) {
@@ -886,7 +892,7 @@ void FileOps::paste(const QString &folder) {
     }
     // Cut files are gone from where they were once moved; pasting them
     // again would find nothing, so the clipboard lets go of them.
-    transferInBackground(paths, folder, cut ? Move : Copy, cut);
+    transferOrQueue(paths, folder, cut ? Move : Copy, cut);
 }
 
 bool FileOps::sameDrive(const QString &path, const QString &folder) {
@@ -922,13 +928,16 @@ FileOps::Mode FileOps::dropMode(Qt::KeyboardModifiers modifiers) {
 // Dropped, files move within a drive and are copied to another, as in
 // other file managers; Ctrl held copies either way, and Shift moves.
 int FileOps::dropInto(const QList<QUrl> &urls, const QString &folder) {
-    if (!canDrop(urls, folder) || !idle())
+    if (!canDrop(urls, folder))
         return Qt::IgnoreAction;
     const QStringList paths = localPaths(urls);
     const Mode mode = dropMode(QGuiApplication::queryKeyboardModifiers());
     const DropAction action = dropAction(paths, folder, mode);
-    transferInBackground(paths, folder, mode, false);
-    return action == Moves ? Qt::MoveAction : Qt::CopyAction;
+    const bool started = transferOrQueue(paths, folder, mode, false);
+    // Only tell a drag source its files moved when the move starts right
+    // away: a queued drop may wait or be taken out of the queue, so an
+    // external source must not remove originals on acknowledgement.
+    return started && action == Moves ? Qt::MoveAction : Qt::CopyAction;
 }
 
 FileOps::DropAction FileOps::dropAction(const QStringList &paths, const QString &folder, Mode mode) {
@@ -1103,6 +1112,7 @@ bool FileOps::inBackground(const std::function<QString(const Job &)> &label, Wor
         emit jobFinished();
         renumber(*job);
         done(watcher->result(), *job);
+        wakeQueues();
     });
     watcher->setFuture(QtConcurrent::run([job, work = std::move(work)]() mutable { return work(*job); }));
     return true;
@@ -1126,6 +1136,7 @@ bool FileOps::runBeside(const QStringList &paths, Work work, Done done) {
         --s_working;
         emit jobFinished();
         done(watcher->result(), *job);
+        wakeQueues();
     });
     watcher->setFuture(QtConcurrent::run([job, work = std::move(work)]() mutable { return work(*job); }));
     return true;
@@ -1170,6 +1181,85 @@ void FileOps::transferInBackground(const QStringList &paths, const QString &fold
     startTransfer(paths, folder, mode, releaseClipboard);
 }
 
+bool FileOps::canStartTransfer(const QStringList &paths, const QString &folder) const {
+    return m_busy.isEmpty() && !m_pending && canStart(Lane::Files)
+           && !overlapsActiveWork(transferPaths(paths, folder));
+}
+
+void FileOps::syncQueueLock() {
+    if (m_queue.isEmpty())
+        m_queueLock.reset();
+    else if (!m_queueLock)
+        m_queueLock.emplace();
+}
+
+void FileOps::wakeQueues() {
+    for (FileOps *ops : s_everyone)
+        if (!ops->m_queue.isEmpty())
+            QMetaObject::invokeMethod(ops, &FileOps::startQueued, Qt::QueuedConnection);
+}
+
+// A copy or a move asked for while another is under way waits its turn,
+// as in other file managers, rather than being refused: four files for
+// four folders are dropped one after the other, not one each time the
+// last has finished.
+bool FileOps::transferOrQueue(const QStringList &paths, const QString &folder, Mode mode, bool releaseClipboard) {
+    if (paths.isEmpty())
+        return false;
+    emit asked();
+    if (m_queue.isEmpty() && canStartTransfer(paths, folder)) {
+        transferInBackground(paths, folder, mode, releaseClipboard);
+        return true;
+    }
+    const bool moving = mode == Move || (mode == Drop && sameDrive(paths.first(), folder));
+    const QString into = QFileInfo(folder).fileName().isEmpty() ? folder : QFileInfo(folder).fileName();
+    const QString name = QFileInfo(paths.first()).fileName();
+    const int count = int(paths.size());
+    const QString label = count == 1 ? (moving ? tr("Move %1 to %2") : tr("Copy %1 to %2")).arg(name, into)
+                          : moving   ? tr("Move %Ln items to %1", "", count).arg(into)
+                                     : tr("Copy %Ln items to %1", "", count).arg(into);
+    m_queue << Queued{paths, folder, mode, releaseClipboard, label};
+    syncQueueLock();
+    emit queuedChanged();
+    return false;
+}
+
+void FileOps::startQueued() {
+    while (!m_queue.isEmpty() && canStartTransfer(m_queue.first().paths, m_queue.first().folder)) {
+        // Begun before it's said to have left the queue, so the banner
+        // has the work to show by the time nothing waits, and the new job's
+        // event-loop locker is held before the queue's is released.
+        const Queued next = m_queue.takeFirst();
+        transferInBackground(next.paths, next.folder, next.mode, next.releaseClipboard);
+        syncQueueLock();
+        emit queuedChanged();
+    }
+}
+
+QStringList FileOps::queue() const {
+    QStringList labels;
+    for (const Queued &queued : m_queue)
+        labels << queued.label;
+    return labels;
+}
+
+void FileOps::dequeue(int index) {
+    if (index < 0 || index >= m_queue.size())
+        return;
+    m_queue.removeAt(index);
+    syncQueueLock();
+    emit queuedChanged();
+    startQueued();
+}
+
+void FileOps::clearQueue() {
+    if (m_queue.isEmpty())
+        return;
+    m_queue.clear();
+    syncQueueLock();
+    emit queuedChanged();
+}
+
 QVariantMap FileOps::clash() const {
     if (!m_pending)
         return {};
@@ -1198,11 +1288,15 @@ void FileOps::answerClash(const QString &choice, bool forAll) {
     m_pending.reset();
     emit clashChanged();
     ready.then(ready.choices);
+    wakeQueues();
 }
 
 void FileOps::dropClash() {
+    if (!m_pending)
+        return;
     m_pending.reset();
     emit clashChanged();
+    wakeQueues();
 }
 
 namespace {
