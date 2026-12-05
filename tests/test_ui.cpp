@@ -2018,6 +2018,7 @@ private slots:
                 property alias cursor: folderView.currentIndex
                 FolderList { id: folderView; anchors.fill: parent; Component.onCompleted: focusView() }
                 function clickRow(row, modifiers) { folderView.itemAtIndex(row).clicked(modifiers) }
+                function letGo() { folderView.letGo() }
                 function hasRow(row) { return folderView.itemAtIndex(row) !== null }
                 function rowPath(row) { const it = folderView.itemAtIndex(row); return it ? it.path : "" }
             }
@@ -2103,6 +2104,17 @@ private slots:
         QCOMPARE(folder->selectedCount(), 3);
         QVERIFY(folder->isSelected(0));
         QVERIFY(!folder->isSelected(3));
+
+        // With nothing selected and no cursor (a click on empty space), the
+        // first Shift-click starts the range and the second extends it.
+        folder->clearSelection();
+        QMetaObject::invokeMethod(root.get(), "letGo");
+        QCOMPARE(folder->selectedCount(), 0);
+        QMetaObject::invokeMethod(root.get(), "clickRow", Q_ARG(QVariant, 1), Q_ARG(QVariant, int(Qt::ShiftModifier)));
+        QCOMPARE(folder->selectedCount(), 1);
+        QMetaObject::invokeMethod(root.get(), "clickRow", Q_ARG(QVariant, 3), Q_ARG(QVariant, int(Qt::ShiftModifier)));
+        QCOMPARE(folder->selectedCount(), 3);
+        QVERIFY(!folder->isSelected(0));
     }
 
     // Renamed inside a folder opened in the list's tree, an item stays
