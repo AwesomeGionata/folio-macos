@@ -1,5 +1,8 @@
 #include "test_helpers.h"
 
+#include <QDragLeaveEvent>
+#include <QWindow>
+
 #include <QClipboard>
 #include <QEventLoopLocker>
 #include <QMimeData>
@@ -835,6 +838,93 @@ private slots:
         QCOMPARE(failed.last().first().toString(), QString("Try again once the work under way is done."));
         QCOMPARE(mode(script), 0644u);
         QTRY_VERIFY(ops.busy().isEmpty());
+    }
+
+    // Ctrl and Shift choose what a drop does, and the window says which
+    // while files are held over a folder.
+    void dropsCopyOrMoveByTheKeysHeld()
+    {
+        QCOMPARE(FileOps::dropMode(Qt::NoModifier), FileOps::Drop);
+        QCOMPARE(FileOps::dropMode(Qt::ControlModifier), FileOps::Copy);
+        QCOMPARE(FileOps::dropMode(Qt::ShiftModifier), FileOps::Move);
+        QCOMPARE(FileOps::dropHintFor(FileOps::Copies, "/home/me/Pictures"), QString("Copy to Pictures"));
+        QCOMPARE(FileOps::dropHintFor(FileOps::Moves, "/home/me/Pictures"), QString("Move to Pictures"));
+        QCOMPARE(FileOps::dropHintFor(FileOps::MovesSomeCopiesOthers, "/home/me/Pictures"),
+                 QString("Move some and copy others to Pictures"));
+        // Trailing slashes still show the folder's own name, not the whole path.
+        QCOMPARE(FileOps::dropHintFor(FileOps::Copies, "/home/me/Pictures/"), QString("Copy to Pictures"));
+        QCOMPARE(FileOps::dropHintFor(FileOps::Moves, "/home/me/Pictures///"), QString("Move to Pictures"));
+        QCOMPARE(FileOps::dropHintFor(FileOps::Copies, "/"), QString("Copy to /"));
+
+        // Held over a folder on the same drive with no key down, a drop
+        // would move; the hint goes when the drag leaves.
+        QTemporaryDir dir;
+        QVERIFY(QDir(dir.path()).mkdir("into"));
+        QFile file(dir.filePath("a.txt"));
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        file.close();
+        // What a drop does is worked out over every file, not the first:
+        // Ctrl copies them all and Shift moves them all, whatever their
+        // drives, and with neither, files of this drive are moved.
+        const QStringList here{dir.filePath("a.txt"), dir.filePath("into")};
+        QCOMPARE(FileOps::dropAction(here, dir.filePath("into"), FileOps::Drop), FileOps::Moves);
+        QCOMPARE(FileOps::dropAction(here, dir.filePath("into"), FileOps::Copy), FileOps::Copies);
+        QCOMPARE(FileOps::dropAction(here, dir.filePath("into"), FileOps::Move), FileOps::Moves);
+        // One from another drive beside one from this: some of each.
+        if (!FileOps::sameDrive("/proc/version", dir.path())) {
+            QCOMPARE(FileOps::dropAction({dir.filePath("a.txt"), "/proc/version"}, dir.filePath("into"), FileOps::Drop),
+                     FileOps::MovesSomeCopiesOthers);
+            QCOMPARE(FileOps::dropAction({"/proc/version"}, dir.filePath("into"), FileOps::Drop), FileOps::Copies);
+        }
+
+        FileOps ops;
+        QSignalSpy hinted(&ops, &FileOps::dropHintChanged);
+        ops.hoverDrop({QUrl::fromLocalFile(dir.filePath("a.txt"))}, dir.filePath("into"));
+        QCOMPARE(ops.dropHint(), QString("Move to into"));
+        ops.leaveDrop(dir.filePath("elsewhere"));
+        QCOMPARE(ops.dropHint(), QString("Move to into"));
+        ops.leaveDrop(dir.filePath("into"));
+        QCOMPARE(ops.dropHint(), QString());
+        QCOMPARE(hinted.count(), 2);
+
+        // An item-level DragLeave (moving between DropAreas in the same window)
+        // must not wipe out the new target's hint; a window-level DragLeave
+        // (cancelled, or carried out of the window) ends it.
+        ops.hoverDrop({QUrl::fromLocalFile(dir.filePath("a.txt"))}, dir.filePath("into"));
+        QCOMPARE(ops.dropHint(), QString("Move to into"));
+        QObject item;
+        QDragLeaveEvent itemLeave;
+        QGuiApplication::sendEvent(&item, &itemLeave);
+        QCOMPARE(ops.dropHint(), QString("Move to into"));
+        QWindow window;
+        QDragLeaveEvent leave;
+        QGuiApplication::sendEvent(&window, &leave);
+        QCOMPARE(ops.dropHint(), QString());
+
+        // Refused while other work is under way: dropInto must return
+        // IgnoreAction (never MoveAction) so a drag source never deletes
+        // files that were not taken.
+        QSignalSpy failed(&ops, &FileOps::failed);
+        ops.trash({dir.filePath("gone.txt")});
+        QVERIFY(!ops.busy().isEmpty());
+        QCOMPARE(ops.dropInto({QUrl::fromLocalFile(dir.filePath("a.txt"))}, dir.filePath("into")),
+                 int(Qt::IgnoreAction));
+        QCOMPARE(failed.count(), 1);
+        QCOMPARE(failed.last().first().toString(), QString("Try again once the work under way is done."));
+        QVERIFY(QFileInfo::exists(dir.filePath("a.txt")));
+        QVERIFY(!QFileInfo::exists(dir.filePath("into/a.txt")));
+        QTRY_VERIFY(ops.busy().isEmpty());
+
+        // Dropping onto itself is also refused with IgnoreAction.
+        QCOMPARE(ops.dropInto({QUrl::fromLocalFile(dir.filePath("into"))}, dir.filePath("into")),
+                 int(Qt::IgnoreAction));
+
+        // Idle, a same-drive drop with no key held returns MoveAction and moves the file.
+        QCOMPARE(ops.dropInto({QUrl::fromLocalFile(dir.filePath("a.txt"))}, dir.filePath("into")),
+                 int(Qt::MoveAction));
+        QTRY_VERIFY(ops.busy().isEmpty());
+        QVERIFY(!QFileInfo::exists(dir.filePath("a.txt")));
+        QVERIFY(QFileInfo::exists(dir.filePath("into/a.txt")));
     }
 
     // A folder shown is counted again when asked, as it is once file

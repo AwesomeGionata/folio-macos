@@ -2509,15 +2509,23 @@ private slots:
                     property string docsPath: ""
                     property var leftCalls: []
                     property var rightCalls: []
+                    // What the stand-in file work says a drop did (MoveAction, CopyAction, or IgnoreAction).
+                    property int dropResult: Qt.MoveAction
+                    property var leftHover: []
+                    property var rightHover: []
                     property QtObject fileOps: QtObject {
                         function canDrop(urls, folder) { win.leftCalls = win.leftCalls.concat(["canDrop:" + folder]); return true }
-                        function dropInto(urls, folder) { win.leftCalls = win.leftCalls.concat(["dropInto:" + folder]) }
+                        function dropInto(urls, folder) { win.leftCalls = win.leftCalls.concat(["dropInto:" + folder]); return win.dropResult }
+                        function hoverDrop(urls, folder) { win.leftHover = win.leftHover.concat(["hover:" + folder]) }
+                        function leaveDrop(folder) { win.leftHover = win.leftHover.concat(["leave:" + folder]) }
                         function localPaths(urls) { return urls.map(u => u.toString().replace("file:" + "/" + "/", "")) }
                         function trash(paths) { win.leftCalls = win.leftCalls.concat(["trash:" + paths.join(",")]) }
                     }
                     property QtObject rightOps: QtObject {
                         function canDrop(urls, folder) { win.rightCalls = win.rightCalls.concat(["canDrop:" + folder]); return true }
-                        function dropInto(urls, folder) { win.rightCalls = win.rightCalls.concat(["dropInto:" + folder]) }
+                        function dropInto(urls, folder) { win.rightCalls = win.rightCalls.concat(["dropInto:" + folder]); return win.dropResult }
+                        function hoverDrop(urls, folder) { win.rightHover = win.rightHover.concat(["hover:" + folder]) }
+                        function leaveDrop(folder) { win.rightHover = win.rightHover.concat(["leave:" + folder]) }
                         function localPaths(urls) { return urls.map(u => u.toString().replace("file:" + "/" + "/", "")) }
                         function trash(paths) { win.rightCalls = win.rightCalls.concat(["trash:" + paths.join(",")]) }
                     }
@@ -2580,16 +2588,19 @@ private slots:
             QTRY_VERIFY((trashRow = rowNamed("Trash")) != nullptr);
             QTRY_VERIFY(docsRow->height() > 0 && trashRow->height() > 0);
 
-            auto dropFileOn = [&](QQuickItem *row) {
+            // What the drop told the app the files came from.
+            Qt::DropAction answered = Qt::IgnoreAction;
+            auto dropFileOn = [&](QQuickItem *row, Qt::DropActions offered = Qt::MoveAction, bool expectAccepted = true) {
                 QMimeData data;
                 data.setUrls({QUrl::fromLocalFile(samplePath)});
                 const QPointF at = row->mapToItem(window->contentItem(), QPointF(row->width() / 2.0, row->height() / 2.0));
-                QDragEnterEvent enter(at, Qt::MoveAction, &data, Qt::LeftButton, Qt::NoModifier);
+                QDragEnterEvent enter(at, offered, &data, Qt::LeftButton, Qt::NoModifier);
                 QGuiApplication::sendEvent(window, &enter);
                 QVERIFY(enter.isAccepted());
-                QDropEvent drop(at, Qt::MoveAction, &data, Qt::LeftButton, Qt::NoModifier);
+                QDropEvent drop(at, offered, &data, Qt::LeftButton, Qt::NoModifier);
                 QGuiApplication::sendEvent(window, &drop);
-                QVERIFY(drop.isAccepted());
+                QCOMPARE(drop.isAccepted(), expectAccepted);
+                answered = drop.dropAction();
             };
 
             dropFileOn(docsRow);
@@ -2597,14 +2608,53 @@ private slots:
                      qPrintable(window->property("leftCalls").toStringList().join(", ")));
             QVERIFY(window->property("rightCalls").toStringList().contains("canDrop:" + docsPath));
             QVERIFY(window->property("rightCalls").toStringList().contains("dropInto:" + docsPath));
+            // Moved, the source hears of a move.
+            QCOMPARE(answered, Qt::MoveAction);
+
+            // Copied (Ctrl held, or onto another drive), a source that
+            // offers both hears of a copy, and one that offers only a move
+            // hears that nothing was done to its files: it never removes
+            // originals that were only copied.
+            window->setProperty("dropResult", int(Qt::CopyAction));
+            dropFileOn(docsRow, Qt::MoveAction | Qt::CopyAction);
+            QCOMPARE(answered, Qt::CopyAction);
+            dropFileOn(docsRow, Qt::MoveAction);
+            QCOMPARE(answered, Qt::IgnoreAction);
+            // Refused (e.g. busy), the drop is not accepted at all.
+            window->setProperty("dropResult", int(Qt::IgnoreAction));
+            dropFileOn(docsRow, Qt::MoveAction, false);
+            window->setProperty("dropResult", int(Qt::MoveAction));
+            dropFileOn(docsRow, Qt::MoveAction | Qt::CopyAction);
+            QCOMPARE(answered, Qt::MoveAction);
 
             dropFileOn(trashRow);
             QVERIFY2(window->property("leftCalls").toStringList().isEmpty(),
                      qPrintable(window->property("leftCalls").toStringList().join(", ")));
             QVERIFY(window->property("rightCalls").toStringList().contains("trash:" + samplePath));
 
+            // Switching panes mid-drag leaves the drop hint on the old FileOps
+            // and transfers it to the newly active pane.
+            window->setProperty("leftHover", QVariantList());
+            window->setProperty("rightHover", QVariantList());
+            {
+                QMimeData data;
+                data.setUrls({QUrl::fromLocalFile(samplePath)});
+                const QPointF at = docsRow->mapToItem(window->contentItem(), QPointF(docsRow->width() / 2.0, docsRow->height() / 2.0));
+                QDragEnterEvent enter(at, Qt::MoveAction, &data, Qt::LeftButton, Qt::NoModifier);
+                QGuiApplication::sendEvent(window, &enter);
+                QVERIFY(enter.isAccepted());
+                QCOMPARE(window->property("rightHover").toStringList(), QStringList{"hover:" + docsPath});
+                sidebar->setProperty("pane", QVariant::fromValue<QObject *>(nullptr));
+                QCOMPARE(window->property("rightHover").toStringList(),
+                         QStringList({"hover:" + docsPath, "leave:" + docsPath}));
+                QCOMPARE(window->property("leftHover").toStringList(), QStringList{"hover:" + docsPath});
+                QDragLeaveEvent leave;
+                QGuiApplication::sendEvent(window, &leave);
+                QCOMPARE(window->property("leftHover").toStringList(),
+                         QStringList({"hover:" + docsPath, "leave:" + docsPath}));
+            }
+
             // Null pane falls back safely to context fileOps.
-            sidebar->setProperty("pane", QVariant::fromValue<QObject *>(nullptr));
             QCOMPARE(sidebar->property("targetFileOps").value<QObject *>(),
                      window->property("fileOps").value<QObject *>());
             dropFileOn(docsRow);
