@@ -12,6 +12,9 @@ DropArea {
     // Trash takes dropped files instead of moving them into a folder, and never
     // springs open.
     property bool trashes: false
+    // Whether holding files over it springs it open. A folder in the path
+    // bar doesn't: it's somewhere to drop, not somewhere to look into.
+    property bool springs: true
     // Which pane's file work handles the drop (the sidebar follows the active pane).
     property var ops: fileOps
 
@@ -100,7 +103,7 @@ DropArea {
 
     SpringOpen {
         id: spring
-        held: area.containsDrag && !area.trashes
+        held: area.containsDrag && !area.trashes && area.springs
         onOpened: area.opened()
     }
 }

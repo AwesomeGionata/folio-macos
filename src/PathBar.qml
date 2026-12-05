@@ -1,7 +1,8 @@
 import QtQuick
 import QtQuick.Layouts
 
-// The breadcrumb path from the left edge. The buttons for how a folder is
+// The breadcrumb path from the left edge; its folders take dropped
+// files. The buttons for how a folder is
 // shown are at the foot of the sidebar, clear of a titlebar's own. Back and
 // forward are keys (Alt+← / Alt+→) and the mouse's thumb buttons.
 Rectangle {
@@ -239,7 +240,11 @@ Rectangle {
             visible: !bar.editing && !bar.searching
             Layout.fillWidth: true
             Layout.fillHeight: true
-            contentWidth: Math.max(width, crumbs.implicitWidth)
+            // 4 px of bleed on each side keeps the first and last crumbs'
+            // drop highlight inside the clip without shifting resting text.
+            Layout.leftMargin: -4
+            Layout.rightMargin: -4
+            contentWidth: Math.max(width, crumbs.implicitWidth + 8)
             clip: true
             boundsBehavior: Flickable.StopAtBounds
             // Long paths keep their end in view; that's where you are.
@@ -253,7 +258,7 @@ Rectangle {
                 id: crumbs
                 // A Row isn't placed by its Flickable, so it's moved to the
                 // right edge by hand when mirrored.
-                x: LayoutMirroring.enabled ? parent.width - width : 0
+                x: LayoutMirroring.enabled ? parent.width - width - 4 : 4
                 anchors.verticalCenter: parent.verticalCenter
                 spacing: 10
 
@@ -276,9 +281,31 @@ Rectangle {
                         }
                         FolioText {
                             text: crumb.modelData.name
-                            color: crumb.last ? theme.brightForeground : crumbMouse.containsMouse ? theme.foreground : theme.secondaryForeground
+                            color: crumb.last || crumbDrop.lit ? theme.brightForeground : crumbMouse.containsMouse ? theme.foreground : theme.secondaryForeground
                             size: 14
                             font.weight: crumb.last ? Font.DemiBold : Font.Normal
+                            // Files dropped on a folder up the path land in
+                            // it, the way to take something out of the
+                            // folder it's in; it lights up to say it would
+                            // take them. Not the folder shown, which the
+                            // view below drops into.
+                            Rectangle {
+                                anchors.fill: parent
+                                anchors.margins: -4
+                                z: -1
+                                visible: crumbDrop.lit
+                                radius: Math.min(4, theme.radius)
+                                color: Qt.alpha(theme.accent, 0.16)
+                                border.width: 1
+                                border.color: theme.accent
+                            }
+                            ItemDrop {
+                                id: crumbDrop
+                                objectName: "crumbDrop"
+                                anchors.margins: -4
+                                folder: crumb.last ? "" : crumb.modelData.path
+                                springs: false
+                            }
                             MouseArea {
                                 id: crumbMouse
                                 anchors.fill: parent
