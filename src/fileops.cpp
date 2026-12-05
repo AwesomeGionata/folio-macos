@@ -2716,6 +2716,8 @@ static QString launchDesktopApp(const QString &path, const QString &appId, const
         g_error_free(error);
     g_list_free_full(files, g_object_unref);
     g_object_unref(app);
+    if (problem.isEmpty())
+        FolderModel::recordRecentAsync(path);
     return problem;
 }
 

@@ -547,7 +547,8 @@ private slots:
     {
         // The path bar shows a view as its own name, so Return on it, or
         // the name typed, goes there rather than to a folder it isn't.
-        QTemporaryDir home;
+        QTemporaryDir home, data;
+        const auto restoreData = dataHomeAt(data.path());
         Backend backend(home.path());
         backend.navigate(FolderModel::recentPath());
         QVERIFY(backend.goTyped(backend.typedPath()));
@@ -556,6 +557,7 @@ private slots:
         backend.navigate(home.path());
         QVERIFY(backend.goTyped(" recent: "));
         QCOMPARE(backend.path(), FolderModel::recentPath());
+        QTRY_VERIFY(!backend.folder()->loading());
     }
 
     void mountsGoByTheirServersName()
@@ -2675,6 +2677,175 @@ private slots:
             QMetaObject::invokeMethod(f.leftPane, "focusView");
             QTRY_COMPARE(f.window->property("activePane").value<QQuickItem *>(), f.leftPane);
             QCOMPARE(f.sidebar->property("targetFileOps").value<QObject *>(), leftOps);
+        }
+    }
+
+    void sidebarRecentsContextMenuOpensAtPointerAndClearsRecents()
+    {
+        QTemporaryDir home;
+        Theme theme(home.filePath("theme"));
+        FileOps fileOps;
+        QQmlEngine engine;
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("fileOps", &fileOps);
+        engine.rootContext()->setContextProperty("plugins", QVariantMap{
+            {"sections", QVariantList{}},
+            {"marks", QVariantMap{}},
+        });
+        engine.rootContext()->setContextProperty("translator", QVariantMap{{"language", "en"}});
+
+        QQmlComponent placesComponent(&engine);
+        placesComponent.setData(R"(
+            import QtQuick
+            QtObject {
+                property string home: "/tmp/home"
+                property var places: [{ name: "Documents", path: "/tmp/home/Documents", icon: "folder" }]
+                property var pinned: []
+                property var views: [
+                    { path: "recent:", icon: "recent" },
+                    { path: "/tmp/trash", icon: "trash" }
+                ]
+                property var devices: []
+                signal failed(string message)
+                function unpin(path) {}
+                function hideFromHome(path) {}
+                function pin(path) { return "" }
+                function eject(path) {}
+            }
+        )", QUrl::fromLocalFile(sourceFolder() + "/MockRecentsPlaces.qml"));
+        std::unique_ptr<QObject> mockPlaces(placesComponent.create());
+        QVERIFY2(mockPlaces, qPrintable(placesComponent.errorString()));
+        engine.rootContext()->setContextProperty("places", mockPlaces.get());
+
+        QQmlComponent component(&engine);
+        component.setData(R"(
+            import QtQuick
+            import QtQuick.Layouts
+            Window {
+                id: win
+                property bool mirrored: false
+                property int cleared: 0
+                width: 800; height: 600; visible: true
+                LayoutMirroring.enabled: mirrored
+                LayoutMirroring.childrenInherit: true
+
+                QtObject {
+                    id: mockBackend
+                    property string path: "/tmp/home/Documents"
+                    function navigate(p) { path = p }
+                    function open(p) { path = p }
+                    function showMessage(m) {}
+                    function clearRecents() { win.cleared++ }
+                }
+
+                RowLayout {
+                    anchors.fill: parent
+                    spacing: 0
+                    Sidebar {
+                        id: sidebar
+                        objectName: "sidebar"
+                        target: mockBackend
+                        Layout.preferredWidth: 190
+                        Layout.fillHeight: true
+                    }
+                    Item {
+                        Layout.fillWidth: true
+                        Layout.fillHeight: true
+                    }
+                }
+
+                function loaderFor(suffix) {
+                    return Array.from(sidebar.children).find(c => c.source && String(c.source).endsWith(suffix))
+                }
+                function rowNamed(label) {
+                    const stack = [sidebar]
+                    while (stack.length > 0) {
+                        const item = stack.pop()
+                        if (item.text === label && item.clicked)
+                            return item
+                        for (let i = 0; i < item.children.length; ++i)
+                            stack.push(item.children[i])
+                    }
+                    return null
+                }
+                function menuBounds(menu) {
+                    const bg = menu.background
+                    const topLeft = bg.mapToItem(null, 0, 0)
+                    return Qt.rect(topLeft.x, topLeft.y, bg.width, bg.height)
+                }
+            }
+        )", QUrl::fromLocalFile(sourceFolder() + "/SidebarRecentsMenuTest.qml"));
+
+        for (const bool mirrored : {false, true}) {
+            std::unique_ptr<QObject> root(component.createWithInitialProperties({{"mirrored", mirrored}}));
+            QVERIFY2(root, qPrintable(component.errorString()));
+            auto *window = qobject_cast<QQuickWindow *>(root.get());
+            QVERIFY(QTest::qWaitForWindowExposed(window));
+
+            auto *sidebar = root->findChild<QQuickItem *>("sidebar");
+            QVERIFY(sidebar);
+
+            auto loaderFor = [&](const QString &suffix) -> QQuickItem * {
+                QVariant out;
+                QMetaObject::invokeMethod(root.get(), "loaderFor", Q_RETURN_ARG(QVariant, out), Q_ARG(QVariant, suffix));
+                return out.value<QQuickItem *>();
+            };
+            auto rowNamed = [&](const QString &label) -> QQuickItem * {
+                QVariant out;
+                QMetaObject::invokeMethod(root.get(), "rowNamed", Q_RETURN_ARG(QVariant, out), Q_ARG(QVariant, label));
+                return out.value<QQuickItem *>();
+            };
+            auto menuBounds = [&](QObject *menu) -> QRectF {
+                QVariant out;
+                QMetaObject::invokeMethod(root.get(), "menuBounds", Q_RETURN_ARG(QVariant, out), Q_ARG(QVariant, QVariant::fromValue(menu)));
+                return out.toRectF();
+            };
+
+            QQuickItem *recentLoader = loaderFor("RecentMenu.qml");
+            QQuickItem *recentsRow = rowNamed("Recents");
+            QQuickItem *trashRow = rowNamed("Trash");
+            QVERIFY(recentLoader && recentsRow && trashRow);
+            QTRY_VERIFY(recentsRow->y() > 0 && trashRow->y() > recentsRow->y());
+
+            // Right-clicking Trash does not open RecentMenu.
+            const QPointF trashClick = trashRow->mapToItem(nullptr, QPointF(trashRow->width() / 2.0, trashRow->height() / 2.0));
+            QTest::mouseClick(window, Qt::RightButton, Qt::NoModifier, trashClick.toPoint());
+            QCoreApplication::processEvents();
+            QVERIFY(!recentLoader->property("active").toBool());
+
+            // Right-clicking Recents opens RecentMenu at the pointer, not offset to row midpoint.
+            const qreal localX = mirrored ? recentsRow->width() - 32.0 : 32.0;
+            const QPointF recentClick = recentsRow->mapToItem(nullptr, QPointF(localX, recentsRow->height() / 2.0));
+            QTest::mouseClick(window, Qt::RightButton, Qt::NoModifier, recentClick.toPoint());
+            QTRY_VERIFY(recentLoader->property("active").toBool());
+            QObject *recentMenu = recentLoader->property("item").value<QObject *>();
+            QVERIFY(recentMenu);
+            QTRY_VERIFY(recentMenu->property("visible").toBool());
+            QCOMPARE(recentMenu->property("parent").value<QQuickItem *>(), recentLoader);
+            QCOMPARE(recentMenu->property("trackShift").toBool(), false);
+            const QRectF r = menuBounds(recentMenu);
+            QVERIFY2(std::abs((mirrored ? r.right() : r.left()) - recentClick.x()) <= 2.0,
+                     qPrintable(QString("RecentMenu mirrored=%1 edge=%2 clickX=%3")
+                                    .arg(mirrored).arg(mirrored ? r.right() : r.left()).arg(recentClick.x())));
+
+            // Triggering "Clear Recents" calls target.clearRecents().
+            QTest::keyClick(window, Qt::Key_Return);
+            QTRY_VERIFY(!recentMenu->property("visible").toBool());
+            QCOMPARE(root->property("cleared").toInt(), 1);
+
+            // Keyboard shortcut on Recents opens beside the row; on Trash it does not.
+            QVERIFY(QMetaObject::invokeMethod(sidebar, "focusSidebar"));
+            const int viewsAt = sidebar->property("viewsAt").toInt();
+            sidebar->setProperty("cursor", viewsAt + 1);
+            QTest::keyClick(window, Qt::Key_Return, Qt::AltModifier);
+            QCoreApplication::processEvents();
+            QVERIFY(!recentMenu->property("visible").toBool());
+
+            sidebar->setProperty("cursor", viewsAt);
+            QTest::keyClick(window, Qt::Key_F10, Qt::ShiftModifier);
+            QTRY_VERIFY(recentMenu->property("visible").toBool());
+            QVERIFY(QMetaObject::invokeMethod(recentMenu, "close"));
+            QTRY_VERIFY(!recentMenu->property("visible").toBool());
         }
     }
 };
