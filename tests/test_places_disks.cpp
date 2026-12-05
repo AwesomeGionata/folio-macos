@@ -1,6 +1,9 @@
 #include "test_helpers.h"
 
 #include <QDBusVariant>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QSignalSpy>
 
 #include <sys/stat.h>
@@ -156,6 +159,89 @@ private slots:
         QCOMPARE(names(places), QStringList({"Go", "Omarchy", "Work", "work"}));
     }
 
+    void importingPinsReportsWhenFolioCannotSaveThem()
+    {
+        QTemporaryDir home;
+        QVERIFY(home.isValid());
+        QVERIFY(QDir().mkpath(home.filePath(".config/gtk-3.0")));
+        QFile legacy(home.filePath(".config/gtk-3.0/bookmarks"));
+        QVERIFY(legacy.open(QIODevice::WriteOnly));
+        legacy.write(QUrl::fromLocalFile(home.filePath("Projects")).toEncoded() + " Projects\n");
+        legacy.close();
+        QVERIFY(QDir().mkpath(home.filePath("Projects")));
+        QFile obstruction(home.filePath(".config/folio"));
+        QVERIFY(obstruction.open(QIODevice::WriteOnly));
+        obstruction.write("not a directory");
+        obstruction.close();
+
+        Places places(home.path());
+        QSignalSpy failed(&places, &Places::failed);
+        places.refresh();
+        QTRY_COMPARE(failed.count(), 1);
+        QVERIFY(failed.first().first().toString().contains("Couldn't import pins"));
+        QVERIFY(places.pinned().isEmpty());
+        QVERIFY(QFileInfo::exists(legacy.fileName()));
+    }
+
+    void freshHomeWithoutGtkBookmarksDoesNotWriteOrFailOnStartup()
+    {
+        QTemporaryDir home;
+        QVERIFY(home.isValid());
+        QVERIFY(QDir().mkpath(home.filePath(".config")));
+        write(home.filePath(".config/folio"), "not a directory");
+
+        Places places(home.path());
+        QSignalSpy failed(&places, &Places::failed);
+        places.refresh();
+        QCoreApplication::processEvents();
+        QCOMPARE(failed.count(), 0);
+        QVERIFY(places.pinned().isEmpty());
+        QVERIFY(!QFileInfo::exists(home.filePath(".config/folio/bookmarks.json")));
+    }
+
+    void existingFolioBookmarksAreNotOverwrittenByGtkBookmarks()
+    {
+        QTemporaryDir home;
+        QVERIFY(home.isValid());
+        for (const char *dir : {"Work/folio", "Work/gtk-only", "Work/my #1 100% café"})
+            QVERIFY(QDir(home.path()).mkpath(dir));
+
+        const QString legacyPath = home.filePath(".config/gtk-3.0/bookmarks");
+        const QString jsonPath = home.filePath(".config/folio/bookmarks.json");
+        QVERIFY(QDir().mkpath(QFileInfo(legacyPath).absolutePath()));
+        QVERIFY(QDir().mkpath(QFileInfo(jsonPath).absolutePath()));
+
+        // Existing Folio bookmarks (even with omitted "label" or empty array)
+        // win over GTK bookmarks, and later GTK edits are ignored.
+        write(legacyPath, QUrl::fromLocalFile(home.filePath("Work/gtk-only")).toEncoded() + " GTK Only\n");
+        const QString special = home.filePath("Work/my #1 100% café");
+        const QJsonArray initial{
+            QJsonObject{{"uri", QString::fromLatin1(QUrl::fromLocalFile(special).toEncoded())}},
+        };
+        write(jsonPath, QJsonDocument(initial).toJson());
+
+        Places places(home.path());
+        QCOMPARE(places.pinned().size(), 1);
+        QCOMPARE(places.pinned().at(0).toMap().value("path").toString(), special);
+        QCOMPARE(places.pinned().at(0).toMap().value("name").toString(), QString("my #1 100% café"));
+        QVERIFY(!places.isPinned(home.filePath("Work/gtk-only")));
+
+        // Corrupt Folio bookmarks are never silently overwritten on pin/unpin/rename.
+        const QByteArray corrupt = "{not valid json";
+        write(jsonPath, corrupt);
+        QSignalSpy failed(&places, &Places::failed);
+        QVERIFY(!places.pin(home.filePath("Work/folio")).isEmpty());
+        places.unpin(special);
+        QCOMPARE(failed.count(), 1);
+        QVERIFY(QDir(home.path()).rename("Work", "Projects"));
+        places.renamed(home.filePath("Work"), home.filePath("Projects"));
+        QCOMPARE(failed.count(), 2);
+
+        QFile file(jsonPath);
+        QVERIFY(file.open(QIODevice::ReadOnly));
+        QCOMPARE(file.readAll(), corrupt);
+    }
+
     void placesTellOnlyWhatChanged()
     {
         // The poll finds the same folders most times: the sidebar isn't
@@ -174,7 +260,7 @@ private slots:
         QCOMPARE(changed.count(), 1);
     }
 
-    void placesPinFoldersAsGtkBookmarks()
+    void placesPinFoldersAsFolioBookmarks()
     {
         QTemporaryDir home;
         for (const char *dir : {"Work/folio", "Downloads", "Work/hype"})
@@ -203,17 +289,20 @@ private slots:
         QVERIFY(!places.isPinned(home.filePath(".config")));
 
         places.unpin(home.filePath("Work/hype"));
-        QFile file(bookmarks);
+        QFile file(home.filePath(".config/folio/bookmarks.json"));
         QVERIFY(file.open(QIODevice::ReadOnly));
         const QByteArray saved = file.readAll();
-        QVERIFY(saved.contains("sftp://studio/srv Studio"));
+        QVERIFY(saved.contains("sftp://studio/srv"));
         QVERIFY(saved.contains("Downloads"));
         QVERIFY(saved.contains("Work/folio"));
         QVERIFY(!saved.contains("Work/hype"));
+        QFile legacyFile(bookmarks);
+        QVERIFY(legacyFile.open(QIODevice::ReadOnly));
+        QVERIFY(legacyFile.readAll().contains("Work/hype"));
         QCOMPARE(places.pinned().size(), 1);
     }
 
-    void placesReorderPinsInGtkBookmarks()
+    void placesReorderPinsInFolioBookmarks()
     {
         QTemporaryDir home;
         for (const char *dir : {"Work/folio notes", "Work/hype", "Work/files", "Downloads"})
@@ -226,21 +315,42 @@ private slots:
         const QByteArray firstLine = QUrl::fromLocalFile(first).toEncoded() + " Folio Notes  \n";
         const QByteArray duplicate = QUrl::fromLocalFile(first + "/").toEncoded() + " Duplicate label\n";
         const QByteArray secondLine = QUrl::fromLocalFile(second).toEncoded() + " Slides\n";
-        const QByteArray thirdLine = QUrl::fromLocalFile(third).toEncoded() + '\n';
-        const QByteArray downloads = QUrl::fromLocalFile(home.filePath("Downloads")).toEncoded() + " Downloads\n";
-        const QByteArray missing = QUrl::fromLocalFile(home.filePath("Work/missing")).toEncoded() + '\n';
         const QByteArray remote = "sftp://studio/srv Studio\n";
-        write(bookmarks, firstLine + duplicate + downloads + secondLine + remote);
+        const QByteArray downloadsLine = QUrl::fromLocalFile(home.filePath("Downloads")).toEncoded() + " Downloads\n";
+        write(bookmarks, firstLine + duplicate + downloadsLine + secondLine + remote);
         Places places(home.path());
         QCOMPARE(places.pinned().size(), 2);
 
-        // A GTK app adds entries between sidebar refreshes. Moving a pin keeps
-        // untouched bookmarks in place and duplicate lines contiguous.
-        write(bookmarks, firstLine + duplicate + downloads + secondLine + remote + thirdLine + missing);
+        // Other Folio writes can add entries between sidebar refreshes.
+        // Moving a pin keeps untouched bookmarks in place and duplicates together.
+        const QString jsonPath = home.filePath(".config/folio/bookmarks.json");
+        const auto jsonBookmark = [](const QString &uri, const QString &label) {
+            return QJsonObject{{"uri", uri}, {"label", label}};
+        };
+        QJsonArray initial;
+        initial << jsonBookmark(QString::fromLatin1(QUrl::fromLocalFile(first).toEncoded()), "Folio Notes")
+                << jsonBookmark(QString::fromLatin1(QUrl::fromLocalFile(first + "/").toEncoded()), "Duplicate label")
+                << jsonBookmark(QString::fromLatin1(QUrl::fromLocalFile(home.filePath("Downloads")).toEncoded()), "Downloads")
+                << jsonBookmark(QString::fromLatin1(QUrl::fromLocalFile(second).toEncoded()), "Slides")
+                << jsonBookmark("sftp://studio/srv", "Studio")
+                << jsonBookmark(QString::fromLatin1(QUrl::fromLocalFile(third).toEncoded()), "")
+                << jsonBookmark(QString::fromLatin1(QUrl::fromLocalFile(home.filePath("Work/missing")).toEncoded()), "");
+        write(jsonPath, QJsonDocument(initial).toJson());
         QVERIFY(places.movePin(first, third));
-        QFile file(bookmarks);
+        QFile file(jsonPath);
         QVERIFY(file.open(QIODevice::ReadOnly));
-        QCOMPARE(file.readAll(), downloads + secondLine + remote + thirdLine + firstLine + duplicate + missing);
+        QJsonParseError parseError;
+        QJsonDocument reordered = QJsonDocument::fromJson(file.readAll(), &parseError);
+        QCOMPARE(parseError.error, QJsonParseError::NoError);
+        QVERIFY(reordered.isArray());
+        const QJsonArray entries = reordered.array();
+        QCOMPARE(entries.size(), 7);
+        QCOMPARE(entries.at(0).toObject().value("label").toString(), QString("Downloads"));
+        QCOMPARE(entries.at(1).toObject().value("label").toString(), QString("Slides"));
+        QCOMPARE(entries.at(2).toObject().value("uri").toString(), QString("sftp://studio/srv"));
+        QCOMPARE(entries.at(3).toObject().value("uri").toString(), QString::fromLatin1(QUrl::fromLocalFile(third).toEncoded()));
+        QCOMPARE(entries.at(4).toObject().value("label").toString(), QString("Folio Notes"));
+        QCOMPARE(entries.at(5).toObject().value("label").toString(), QString("Duplicate label"));
         file.close();
 
         const Places reloaded(home.path());
@@ -254,9 +364,9 @@ private slots:
         QVERIFY(!places.movePin(first, first));
         QVERIFY(!places.movePin(first, home.filePath("Downloads")));
 
-        // Root can still write after directory write permission is removed.
+        // Folio reports a failed save without changing its in-memory order.
         if (::geteuid() != 0) {
-            const QString folder = QFileInfo(bookmarks).absolutePath();
+            const QString folder = QFileInfo(jsonPath).absolutePath();
             const auto permissions = QFile::permissions(folder);
             QVERIFY(QFile::setPermissions(folder, QFile::ReadOwner | QFile::ExeOwner));
             const auto restore = qScopeGuard([&] { QFile::setPermissions(folder, permissions); });
@@ -266,10 +376,14 @@ private slots:
             QCOMPARE(places.pinned(), reloaded.pinned());
         }
 
-        // Moving back up places the moved pin's lines before the destination.
+        // Moving back up places the moved pin before the destination.
         QVERIFY(places.movePin(first, second));
         QVERIFY(file.open(QIODevice::ReadOnly));
-        QCOMPARE(file.readAll(), downloads + firstLine + duplicate + secondLine + remote + thirdLine + missing);
+        reordered = QJsonDocument::fromJson(file.readAll(), &parseError);
+        QCOMPARE(parseError.error, QJsonParseError::NoError);
+        QCOMPARE(reordered.array().at(1).toObject().value("label").toString(), QString("Folio Notes"));
+        QCOMPARE(reordered.array().at(2).toObject().value("label").toString(), QString("Duplicate label"));
+        QCOMPARE(reordered.array().at(3).toObject().value("label").toString(), QString("Slides"));
         file.close();
     }
 
@@ -284,10 +398,10 @@ private slots:
         QCOMPARE(places.pin(home.filePath("Work/folio")), QString());
         QVERIFY(places.isPinned(home.filePath("Work/folio")));
 
-        const QString gtkDir = home.filePath(".config/gtk-3.0");
-        QVERIFY(QFile::setPermissions(gtkDir, QFile::ReadOwner | QFile::ExeOwner));
-        const auto restore = qScopeGuard([gtkDir] {
-            QFile::setPermissions(gtkDir, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+        const QString folioDir = home.filePath(".config/folio");
+        QVERIFY(QFile::setPermissions(folioDir, QFile::ReadOwner | QFile::ExeOwner));
+        const auto restore = qScopeGuard([folioDir] {
+            QFile::setPermissions(folioDir, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
         });
 
         QSignalSpy failed(&places, &Places::failed);
@@ -308,13 +422,14 @@ private slots:
 
         const QString bookmarks = home.filePath(".config/gtk-3.0/bookmarks");
         QDir().mkpath(QFileInfo(bookmarks).absolutePath());
-        write(bookmarks,
+        const QByteArray legacyContents =
               QUrl::fromLocalFile(home.filePath("Work/direct")).toEncoded() + " Direct  \n"
               + QUrl::fromLocalFile(home.filePath("Work/sub/deep")).toEncoded() + " Deep\n"
               + QUrl::fromLocalFile(home.filePath("Work/sub/my space")).toEncoded() + "\n"
               + QUrl::fromLocalFile(home.filePath("Work2/other")).toEncoded() + " Sibling\n"
               + QUrl::fromLocalFile(home.filePath("OldFolder/child")).toEncoded() + " Stale\n"
-              + "sftp://studio/Work/remote Remote\n");
+              + "sftp://studio/Work/remote Remote\n";
+        write(bookmarks, legacyContents);
 
         Places places(home.path());
         QCOMPARE(places.pinned().size(), 4);
@@ -345,16 +460,20 @@ private slots:
         QCOMPARE(namesByPath.value(home.filePath("Projects/sub/my space")), QString("my space"));
         QCOMPARE(namesByPath.value(home.filePath("Work2/other")), QString("Sibling"));
 
-        QFile file(bookmarks);
+        QFile file(home.filePath(".config/folio/bookmarks.json"));
         QVERIFY(file.open(QIODevice::ReadOnly));
         const QByteArray saved = file.readAll();
-        QVERIFY(saved.contains(QUrl::fromLocalFile(home.filePath("Projects/direct")).toEncoded() + " Direct  \n"));
-        QVERIFY(saved.contains("sftp://studio/Work/remote Remote"));
+        QVERIFY(saved.contains(QUrl::fromLocalFile(home.filePath("Projects/direct")).toEncoded()));
+        QVERIFY(saved.contains("\"label\": \"Direct\""));
+        QVERIFY(saved.contains("sftp://studio/Work/remote"));
         QVERIFY(saved.contains("Work2/other"));
         QVERIFY(saved.contains("OldFolder/child"));
         QVERIFY(!saved.contains("RenamedFile/child"));
         QVERIFY(!saved.contains("Work/direct"));
         QVERIFY(!saved.contains("Work/sub"));
+        QFile legacyFile(bookmarks);
+        QVERIFY(legacyFile.open(QIODevice::ReadOnly));
+        QCOMPARE(legacyFile.readAll(), legacyContents);
     }
 
     // Hide in a Home folder's sidebar menu takes it out of Home; Show in

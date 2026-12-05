@@ -126,6 +126,7 @@
   "Couldn't extract %1: it's damaged, or isn't an archive Folio can read.": "Couldn't extract %1: it's damaged, or isn't an archive Folio can read.",
   "Couldn't extract %1: it's protected by a password.": "Couldn't extract %1: it's protected by a password.",
   "Couldn't format %1. %2": "Couldn't format %1. %2",
+  "Couldn't import pins to %1.": "Couldn't import pins to %1.",
   "Couldn't list this archive.": "Couldn't list this archive.",
   "Couldn't make %1 executable.": "Couldn't make %1 executable.",
   "Couldn't make %1 not executable.": "Couldn't make %1 not executable.",

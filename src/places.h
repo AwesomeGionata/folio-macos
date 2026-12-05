@@ -1,12 +1,20 @@
 #pragma once
 
 #include <QFutureWatcher>
+#include <QList>
 #include <QObject>
 #include <QSet>
+#include <QString>
 #include <QTimer>
 #include <QVariantList>
 
 struct Disk;
+
+struct FolioBookmark {
+    QString uri;
+    QString localPath;
+    QString label;
+};
 
 // The sidebar's own rows: the user's places, pinned folders, views and
 // drives (plugins add the rest). Each list is small, so it is handed to QML
@@ -32,10 +40,10 @@ public:
 
     Q_INVOKABLE void refresh();
 
-    // Pins are GTK's bookmarks (~/.config/gtk-3.0/bookmarks), so a folder
-    // pinned here is also in every GTK file dialog, and the other way round.
-    // Returns an empty string, or why it couldn't be pinned. Unpinning emits
-    // `failed` if the bookmarks file couldn't be saved.
+    // Pins live in Folio's own JSON bookmark file. On first use, existing GTK
+    // bookmarks are imported without changing the source. Returns an empty
+    // string, or why it couldn't be pinned. Unpinning emits `failed` if Folio's
+    // bookmark file couldn't be saved.
     Q_INVOKABLE QString pin(const QString &path);
     Q_INVOKABLE void unpin(const QString &path);
     Q_INVOKABLE bool isPinned(const QString &path) const;
@@ -109,17 +117,19 @@ private:
     void mountsRead();
     void refreshPinned();
     QString bookmarksPath() const;
+    QString legacyBookmarksPath() const;
     QString configPath() const;
     QString hiddenPath() const;
     QStringList readHidden() const;
     bool writeHidden(const QStringList &names);
-    QStringList readBookmarkLines() const;
-    bool writeBookmarkLines(const QStringList &lines);
+    QList<FolioBookmark> readBookmarks(bool *ok = nullptr, bool *fromLegacy = nullptr) const;
+    bool writeBookmarks(const QList<FolioBookmark> &bookmarks);
     QString userDirectory(int location, const QString &fallback) const;
 
     QString m_home;
     bool m_realHome;
     QVariantList m_places, m_pinned, m_views, m_devices;
+    bool m_bookmarkImportFailureReported = false;
     // The names of home's folders left out of its section.
     QStringList m_hidden;
     QTimer m_poll;
