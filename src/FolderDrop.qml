@@ -1,4 +1,5 @@
 import QtQuick
+import Folio 1.0
 
 // Takes files dropped on a view's empty space into its folder, lighting up
 // while they hover. A folder item in the view takes drops on itself first;
@@ -35,6 +36,25 @@ DropArea {
         }
     }
 
+    // A drag held still says nothing more, so a folder that springs open
+    // under it never hears it arrive, and files let go of there went
+    // nowhere. The window is told again where the drag is once this shows
+    // another folder, and again as its items come in under the pointer.
+    HeldDrag { id: held; item: area; view: area.items }
+    Connections {
+        target: area.items
+        ignoreUnknownSignals: true
+        function onCountChanged() { held.schedule(false) }
+        function onModelChanged() { held.schedule(false) }
+    }
+    Connections {
+        target: area.items && area.items.model instanceof QtObject ? area.items.model : null
+        ignoreUnknownSignals: true
+        function onModelReset() { held.schedule(false) }
+        function onRowsInserted() { held.schedule(false) }
+        function onRowsRemoved() { held.schedule(false) }
+    }
+
     keys: ["text/uri-list"]
     // What a drop here would do is said in the window while it's held
     // here: copy or move, as Ctrl and Shift choose.
@@ -61,7 +81,10 @@ DropArea {
     onEntered: (drag) => hover(drag, true)
     onPositionChanged: (drag) => hover(drag, false)
     onExited: unhover()
-    onFolderChanged: unhover()
+    onFolderChanged: {
+        unhover()
+        held.schedule(true)
+    }
     onEnabledChanged: unhover()
     Component.onDestruction: unhover()
     onDropped: (drop) => {

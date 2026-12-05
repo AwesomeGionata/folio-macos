@@ -259,6 +259,208 @@ private slots:
         QTRY_COMPARE_WITH_TIMEOUT(root->property("opened").toInt(), 1, 1500);
     }
 
+    void filesDropIntoAFolderSprungOpen_data()
+    {
+        QTest::addColumn<QString>("viewType");
+        QTest::addColumn<QString>("contents");
+        for (const QString &view : {QString("FolderGrid"), QString("FolderList"), QString("FolderColumns")}) {
+            const QString tag = view == "FolderGrid" ? "grid" : view == "FolderList" ? "list" : "columns";
+            QTest::newRow(qPrintable(tag + "-empty")) << view << QString("empty");
+            QTest::newRow(qPrintable(tag + "-same-count")) << view << QString("same-count");
+            QTest::newRow(qPrintable(tag + "-subfolder")) << view << QString("subfolder");
+        }
+    }
+
+    // Files held over a folder until it springs open, then let go of
+    // without moving on, land in it (or in a subfolder that appears under
+    // the pointer): the view that took the folder's place hears of the drag
+    // it never saw arrive, including when the item count does not change.
+    void filesDropIntoAFolderSprungOpen()
+    {
+        QFETCH(QString, viewType);
+        QFETCH(QString, contents);
+        QTemporaryDir home;
+        // Start two levels deep so column view scrolls the sprung-open column
+        // into the pointer's spot (with multiple ancestor ColumnDrops sharing
+        // the window's single HeldDrag event filter).
+        QDir(home.path()).mkpath("a/b/folder");
+        const QString startPath = home.filePath("a/b");
+        const QString folderPath = home.filePath("a/b/folder");
+        const QString notesPath = home.filePath("a/b/notes.txt");
+        write(notesPath, "x");
+        if (contents == "same-count") {
+            write(folderPath + "/a.txt", "a");
+            write(folderPath + "/b.txt", "b");
+        } else if (contents == "subfolder") {
+            QDir(folderPath).mkpath("aaa");
+            write(folderPath + "/zzz.txt", "z");
+        }
+        Backend backend(home.path());
+        backend.navigate(startPath);
+        QTRY_COMPARE(backend.folder()->rowCount(), 2);
+        Theme theme(home.filePath("theme"));
+        FileOps fileOps;
+        Translator translator(home.filePath("language"), sourceFolder() + "/i18n");
+        Thumbnails thumbnails(home.filePath("cache"), {home.filePath("none")});
+        QQmlEngine engine;
+        engine.rootContext()->setContextProperty("backend", &backend);
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("fileOps", &fileOps);
+        engine.rootContext()->setContextProperty("translator", &translator);
+        engine.rootContext()->setContextProperty("plugins", QVariantMap{{"views", QVariantMap{}}});
+        engine.addImageProvider("thumb", new ThumbnailProvider(&thumbnails));
+        QQmlComponent component(&engine);
+        // The grid and the list lie over the pane's drop area for empty
+        // space, as in FolderPane; the columns have one of their own each.
+        component.setData(QString(R"(
+            import QtQuick
+            Window {
+                width: 640; height: 480; visible: true
+                %1 { id: folderView; anchors.fill: parent }
+                %2
+            }
+        )").arg(viewType, viewType == "FolderColumns" ? ""
+                : "FolderDrop { anchors.fill: parent; z: -1; folder: backend.path; items: folderView }").toUtf8(),
+                          QUrl::fromLocalFile(sourceFolder() + "/SpringDropTest.qml"));
+        std::unique_ptr<QObject> root(component.create());
+        QVERIFY2(root, qPrintable(component.errorString()));
+        auto *window = qobject_cast<QQuickWindow *>(root.get());
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+
+        // Over the folder's tile or row, wherever the view puts it.
+        const std::function<QQuickItem *(QQuickItem *)> find = [&](QQuickItem *in) {
+            if (in->isVisible() && in->property("isDir").toBool() && in->property("path").toString() == folderPath)
+                return in;
+            for (QQuickItem *child : in->childItems())
+                if (QQuickItem *found = find(child))
+                    return found;
+            return static_cast<QQuickItem *>(nullptr);
+        };
+        const std::function<QQuickItem *(QQuickItem *, const QString &, bool)> findDrop =
+            [&](QQuickItem *in, const QString &path, bool backdrop) {
+                if (in->isVisible() && in->isEnabled()
+                    && in->property("folder").toString() == path
+                    && in->property("containsDrag").isValid()
+                    && in->property("items").isValid() == backdrop)
+                    return in;
+                for (QQuickItem *child : in->childItems())
+                    if (QQuickItem *found = findDrop(child, path, backdrop))
+                        return found;
+                return static_cast<QQuickItem *>(nullptr);
+            };
+        QQuickItem *item = nullptr;
+        QTRY_VERIFY((item = find(window->contentItem())) != nullptr);
+        const QPointF at = item->mapToScene(QPointF(item->width() / 2, item->height() / 2));
+        QMimeData data;
+        data.setUrls({QUrl::fromLocalFile(notesPath)});
+        QDragEnterEvent enter(at, Qt::CopyAction | Qt::LinkAction, &data, Qt::LeftButton, Qt::NoModifier);
+        QGuiApplication::sendEvent(window, &enter);
+        QVERIFY(enter.isAccepted());
+        QTRY_COMPARE_WITH_TIMEOUT(backend.path(), folderPath, 3000);
+        QTRY_VERIFY(!backend.folder()->loading());
+
+        QQuickItem *folderDrop = nullptr;
+        QTRY_VERIFY((folderDrop = findDrop(window->contentItem(), folderPath, true)) != nullptr);
+        if (contents == "subfolder") {
+            const QString subPath = folderPath + "/aaa";
+            QQuickItem *subDrop = nullptr;
+            QTRY_VERIFY((subDrop = findDrop(window->contentItem(), subPath, false)) != nullptr);
+            QTRY_VERIFY(subDrop->property("containsDrag").toBool());
+            QVERIFY(!folderDrop->property("containsDrag").toBool());
+
+            QDropEvent drop(at, Qt::CopyAction | Qt::LinkAction, &data, Qt::LeftButton, Qt::NoModifier);
+            QGuiApplication::sendEvent(window, &drop);
+            QTRY_VERIFY_WITH_TIMEOUT(QFile::exists(subPath + "/notes.txt"), 3000);
+            QVERIFY(!QFile::exists(folderPath + "/notes.txt"));
+            QVERIFY(!QFile::exists(notesPath));
+        } else {
+            QTRY_VERIFY(folderDrop->property("containsDrag").toBool());
+
+            QDropEvent drop(at, Qt::CopyAction | Qt::LinkAction, &data, Qt::LeftButton, Qt::NoModifier);
+            QGuiApplication::sendEvent(window, &drop);
+            QTRY_VERIFY_WITH_TIMEOUT(QFile::exists(folderPath + "/notes.txt"), 3000);
+            QVERIFY(!QFile::exists(notesPath));
+        }
+    }
+
+    // When column navigation shifts the active column left out from under a
+    // stationary pointer, leaving blank space to its right, the replayed drag
+    // move clears its stale grab instead of dropping into it from blank space.
+    void columnsNavigationClearsStaleDropTargetOverBlankSpace()
+    {
+        QTemporaryDir home;
+        QDir(home.path()).mkpath("a/b/c");
+        QDir(home.path()).mkpath("empty");
+        const QString deepPath = home.filePath("a/b/c");
+        const QString emptyPath = home.filePath("empty");
+        const QString notesPath = home.filePath("notes.txt");
+        write(notesPath, "x");
+        Backend backend(home.path());
+        backend.navigate(deepPath);
+        QTRY_VERIFY(!backend.folder()->loading());
+        Theme theme(home.filePath("theme"));
+        FileOps fileOps;
+        Translator translator(home.filePath("language"), sourceFolder() + "/i18n");
+        Thumbnails thumbnails(home.filePath("cache"), {home.filePath("none")});
+        QQmlEngine engine;
+        engine.rootContext()->setContextProperty("backend", &backend);
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("fileOps", &fileOps);
+        engine.rootContext()->setContextProperty("translator", &translator);
+        engine.rootContext()->setContextProperty("plugins", QVariantMap{{"views", QVariantMap{}}});
+        engine.addImageProvider("thumb", new ThumbnailProvider(&thumbnails));
+        QQmlComponent component(&engine);
+        component.setData(R"(
+            import QtQuick
+            Window {
+                width: 640; height: 480; visible: true
+                FolderColumns { anchors.fill: parent }
+            }
+        )", QUrl::fromLocalFile(sourceFolder() + "/SpringShiftTest.qml"));
+        std::unique_ptr<QObject> root(component.create());
+        QVERIFY2(root, qPrintable(component.errorString()));
+        auto *window = qobject_cast<QQuickWindow *>(root.get());
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+
+        const std::function<QQuickItem *(QQuickItem *, const QString &)> findBackdrop =
+            [&](QQuickItem *in, const QString &path) {
+                if (in->isVisible() && in->isEnabled()
+                    && in->property("folder").toString() == path
+                    && in->property("containsDrag").isValid()
+                    && in->property("items").isValid())
+                    return in;
+                for (QQuickItem *child : in->childItems())
+                    if (QQuickItem *found = findBackdrop(child, path))
+                        return found;
+                return static_cast<QQuickItem *>(nullptr);
+            };
+        QQuickItem *hereDrop = nullptr;
+        QTRY_VERIFY((hereDrop = findBackdrop(window->contentItem(), deepPath)) != nullptr);
+
+        // Hold near the right edge of `here` (`a/b/c`, at x in [379, 639]).
+        // Navigating to `empty` puts `home` at [0, 260] and `here` (`empty`)
+        // at [261, 521], leaving blank space at x in [522, 640] under `at`.
+        const QPointF at = hereDrop->mapToScene(QPointF(hereDrop->width() - 20, 100));
+        QVERIFY(at.x() > 540);
+        QMimeData data;
+        data.setUrls({QUrl::fromLocalFile(notesPath)});
+        QDragEnterEvent enter(at, Qt::CopyAction | Qt::LinkAction, &data, Qt::LeftButton, Qt::NoModifier);
+        QGuiApplication::sendEvent(window, &enter);
+        QVERIFY(enter.isAccepted());
+        QVERIFY(hereDrop->property("containsDrag").toBool());
+
+        backend.navigate(emptyPath);
+        QTRY_COMPARE_WITH_TIMEOUT(backend.path(), emptyPath, 3000);
+        QTRY_VERIFY(!backend.folder()->loading());
+        QTRY_VERIFY(!hereDrop->property("containsDrag").toBool());
+
+        QDropEvent drop(at, Qt::CopyAction | Qt::LinkAction, &data, Qt::LeftButton, Qt::NoModifier);
+        QGuiApplication::sendEvent(window, &drop);
+        QVERIFY(!drop.isAccepted());
+        QVERIFY(QFile::exists(notesPath));
+        QVERIFY(!QFile::exists(emptyPath + "/notes.txt"));
+    }
+
     // The list gives the rows it scrolls out to the files it scrolls in.
     // One that lands under a still pointer is still hovered, so it takes a
     // new picture for dragging there rather than keep its last file's.
