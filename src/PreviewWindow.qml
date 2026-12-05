@@ -86,6 +86,7 @@ ApplicationWindow {
     Shortcut { sequence: "K"; enabled: !win.helpVisible; context: Qt.ApplicationShortcut; onActivated: win.call("toggle") }
     Shortcut { sequence: "Shift+Left"; enabled: !win.helpVisible; context: Qt.ApplicationShortcut; onActivated: win.call("seek", -5) }
     Shortcut { sequence: "Shift+Right"; enabled: !win.helpVisible; context: Qt.ApplicationShortcut; onActivated: win.call("seek", 5) }
+    Shortcut { sequences: [StandardKey.Copy]; enabled: !win.helpVisible; context: Qt.ApplicationShortcut; onActivated: win.call("copy") }
 
     Item {
         anchors.fill: parent
@@ -385,6 +386,7 @@ ApplicationWindow {
 
             function scroll(direction) { contentY = Math.max(0, Math.min(contentHeight - height, contentY + direction * 60)) }
             function page(direction) { contentY = Math.max(0, Math.min(contentHeight - height, contentY + direction * (height - 60))) }
+            function copy() { if (body.selectionStart !== body.selectionEnd) body.copy() }
 
             Connections {
                 target: previewer
@@ -393,6 +395,7 @@ ApplicationWindow {
 
             TextEdit {
                 id: body
+                objectName: "previewText"
                 width: Math.min(flick.width - 96, win.viewer === "markdown" ? 820 : 1200)
                 x: (flick.width - width) / 2
                 y: 36

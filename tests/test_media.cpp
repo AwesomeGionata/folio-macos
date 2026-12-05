@@ -1,5 +1,6 @@
 #include "test_helpers.h"
 
+#include <QClipboard>
 #include <QImage>
 #include <QImageReader>
 #include <QJsonDocument>
@@ -1387,6 +1388,171 @@ private slots:
         QTRY_COMPARE(pages(), 1);
         QMetaObject::invokeMethod(window.get(), "upDown", Q_ARG(QVariant, 1));
         QCOMPARE(steps(), 1);
+    }
+
+    void previewCopiesSelectedPdfTextFromNonCenterPage()
+    {
+        QTemporaryDir dir;
+        const auto writePdf = [&](const QString &name, const QStringList &pageTexts) {
+            QPdfWriter pdf(dir.filePath(name));
+            pdf.setResolution(72);
+            // Wide aspect so page 0 spans past the viewport midpoint while page 1 is also visible below it.
+            pdf.setPageSize(QPageSize(QSizeF(300, 180), QPageSize::Point));
+            pdf.setPageMargins(QMarginsF(0, 0, 0, 0));
+            QPainter painter(&pdf);
+            painter.setFont(QFont("sans-serif", 18));
+            for (int i = 0; i < pageTexts.size(); ++i) {
+                if (i > 0)
+                    pdf.newPage();
+                painter.drawText(QRect(20, 20, 260, 140), Qt::AlignCenter, pageTexts.at(i));
+            }
+        };
+        writePdf("two.pdf", {"FirstPageText", "SecondPageText", "ThirdPageText"});
+        writePdf("other.pdf", {"OtherPdfText"});
+
+        Previewer previewer([](const QString &) -> QString { return {}; });
+        previewer.start(dir.filePath("two.pdf"), false, "name");
+        Theme theme(dir.filePath("theme"));
+        Thumbnails thumbnails(dir.filePath("cache"), {dir.filePath("none")});
+        QQmlEngine engine;
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("translator", QVariantMap{{"language", "en"}});
+        engine.rootContext()->setContextProperty("previewer", &previewer);
+        engine.addImageProvider("thumb", new ThumbnailProvider(&thumbnails));
+        QQmlComponent pdf(&engine);
+        pdf.setData("import QtQuick.Pdf\nPdfDocument {}\n", QUrl());
+        if (pdf.isError())
+            QSKIP("Qt PDF isn't installed");
+
+        QQmlComponent component(&engine, QUrl("qrc:/FolioUI/PreviewWindow.qml"));
+        std::unique_ptr<QObject> root(component.create());
+        QVERIFY2(root, qPrintable(component.errorString()));
+        auto *window = qobject_cast<QQuickWindow *>(root.get());
+        QVERIFY(window);
+        window->resize(680, 620);
+        window->requestActivate();
+        QVERIFY(QTest::qWaitForWindowActive(window));
+
+        const auto selectionForPage = [&](int page) -> QQuickItem * {
+            QQuickItem *found = nullptr;
+            std::function<void(QQuickItem *)> walk = [&](QQuickItem *item) {
+                if (!item || found)
+                    return;
+                if (QByteArray(item->metaObject()->className()).contains("PdfSelection")
+                    && item->property("page").toInt() == page) {
+                    found = item;
+                    return;
+                }
+                for (QQuickItem *child : item->childItems())
+                    walk(child);
+            };
+            walk(window->contentItem());
+            return found;
+        };
+
+        auto *pdfView = qobject_cast<QQuickItem *>(window->property("view").value<QObject *>());
+        QVERIFY(pdfView);
+        QQuickItem *page0 = nullptr;
+        QQuickItem *page1 = nullptr;
+        const auto pageContainsViewportMidpoint = [&](QQuickItem *selection) {
+            const QPointF midpoint = pdfView->mapToScene(QPointF(pdfView->width() / 2, pdfView->height() / 2));
+            const QRectF rect(selection->mapToScene(QPointF(0, 0)), QSizeF(selection->width(), selection->height()));
+            return rect.contains(midpoint);
+        };
+        QTRY_VERIFY((page0 = selectionForPage(0)) != nullptr
+                    && (page1 = selectionForPage(1)) != nullptr
+                    && pageContainsViewportMidpoint(page0)
+                    && !pageContainsViewportMidpoint(page1));
+
+        // Focus page 0 (as a touchscreen tap does) with an earlier selection, then select on
+        // the non-center second page: selecting page 1 clears page 0's highlight, Ctrl+C copies
+        // page 1's selection, and Qt's focused PdfSelection keyReleaseEvent must not overwrite
+        // or clear the clipboard while page 0 keeps keyboard focus.
+        page0->forceActiveFocus();
+        QVERIFY(page0->hasActiveFocus());
+        QVERIFY(QMetaObject::invokeMethod(page0, "selectAll"));
+        QTRY_VERIFY(page0->property("text").toString().contains("FirstPageText"));
+        QVERIFY(QMetaObject::invokeMethod(page1, "selectAll"));
+        QTRY_VERIFY(page1->property("text").toString().contains("SecondPageText"));
+        QTRY_VERIFY(page0->property("text").toString().isEmpty());
+
+        auto *clipboard = QGuiApplication::clipboard();
+        clipboard->setText("before pdf copy");
+        QTest::keyClick(window, Qt::Key_C, Qt::ControlModifier);
+        QCoreApplication::processEvents();
+        QVERIFY2(clipboard->text().contains("SecondPageText"), qPrintable(clipboard->text()));
+        QVERIFY(!clipboard->text().contains("FirstPageText"));
+        QVERIFY(page0->hasActiveFocus());
+
+        // Clearing the active selection on page 1 leaves no highlighted text and Ctrl+C leaves the clipboard alone.
+        QVERIFY(QMetaObject::invokeMethod(page1, "clear"));
+        QTRY_VERIFY(page1->property("text").toString().isEmpty());
+        QVERIFY(page0->property("text").toString().isEmpty());
+        clipboard->setText("after clearing active selection");
+        QTest::keyClick(window, Qt::Key_C, Qt::ControlModifier);
+        QCoreApplication::processEvents();
+        QCOMPARE(clipboard->text(), QString("after clearing active selection"));
+        QVERIFY(page0->hasActiveFocus());
+
+        // Jumping away so the selected page is off-screen must not copy its stale selection.
+        QVERIFY(QMetaObject::invokeMethod(page0, "selectAll"));
+        QTRY_VERIFY(page0->property("text").toString().contains("FirstPageText"));
+        QVERIFY(QMetaObject::invokeMethod(pdfView, "page", Q_ARG(QVariant, 2)));
+        const auto pageVisible = [&](int page) {
+            auto *sel = selectionForPage(page);
+            if (!sel || !sel->isVisible())
+                return false;
+            const QRectF bounds(sel->mapToItem(pdfView, QPointF(0, 0)), QSizeF(sel->width(), sel->height()));
+            return bounds.intersects(QRectF(0, 0, pdfView->width(), pdfView->height()));
+        };
+        QTRY_VERIFY(!pageVisible(0) && pageVisible(2));
+        clipboard->setText("before offscreen copy");
+        QTest::keyClick(window, Qt::Key_C, Qt::ControlModifier);
+        QCoreApplication::processEvents();
+        QCOMPARE(clipboard->text(), QString("before offscreen copy"));
+
+        // Switching to another PDF clears an active copyable selection so Ctrl+C leaves the clipboard alone.
+        auto *page2 = selectionForPage(2);
+        QVERIFY(page2);
+        QVERIFY(QMetaObject::invokeMethod(page2, "selectAll"));
+        QTRY_VERIFY(page2->property("text").toString().contains("ThirdPageText"));
+        clipboard->setText("before switch copy");
+        QTest::keyClick(window, Qt::Key_C, Qt::ControlModifier);
+        QCoreApplication::processEvents();
+        QVERIFY2(clipboard->text().contains("ThirdPageText"), qPrintable(clipboard->text()));
+
+        clipboard->setText("after switch");
+        previewer.show(dir.filePath("other.pdf"));
+        const auto pageCount = [&]() -> int {
+            for (QObject *child : pdfView->children())
+                if (child->property("pageCount").isValid())
+                    return child->property("pageCount").toInt();
+            return -1;
+        };
+        QTRY_VERIFY(previewer.url().endsWith("other.pdf") && pageCount() == 1 && pageVisible(0));
+        QTest::keyClick(window, Qt::Key_C, Qt::ControlModifier);
+        QCoreApplication::processEvents();
+        QCOMPARE(clipboard->text(), QString("after switch"));
+
+        // Selecting identical text on two visible pages tracks the second delegate (clearing the
+        // first) even though view.selectedText does not change, so Ctrl+C still copies page 1.
+        writePdf("same.pdf", {"IdenticalText", "IdenticalText"});
+        previewer.show(dir.filePath("same.pdf"));
+        QQuickItem *same0 = nullptr;
+        QQuickItem *same1 = nullptr;
+        QTRY_VERIFY(previewer.url().endsWith("same.pdf") && pageCount() == 2
+                    && (same0 = selectionForPage(0)) != nullptr
+                    && (same1 = selectionForPage(1)) != nullptr
+                    && pageVisible(0) && pageVisible(1));
+        QVERIFY(QMetaObject::invokeMethod(same0, "selectAll"));
+        QTRY_VERIFY(same0->property("text").toString().contains("IdenticalText"));
+        QVERIFY(QMetaObject::invokeMethod(same1, "selectAll"));
+        QTRY_VERIFY(same1->property("text").toString().contains("IdenticalText"));
+        QTRY_VERIFY(same0->property("text").toString().isEmpty());
+        clipboard->setText("before identical copy");
+        QTest::keyClick(window, Qt::Key_C, Qt::ControlModifier);
+        QCoreApplication::processEvents();
+        QVERIFY2(clipboard->text().contains("IdenticalText"), qPrintable(clipboard->text()));
     }
 
     void picturesShowWholeAtTheirOwnAspectRatio()

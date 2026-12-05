@@ -3688,6 +3688,50 @@ private slots:
         QCOMPARE(opsA.undoName(), QString());
     }
 
+    void previewCopiesSelectedTextWithoutMovingFocus()
+    {
+        QTemporaryDir dir;
+        const QString path = dir.filePath("sample.txt");
+        write(path, "before selected after");
+        Previewer previewer([](const QString &) -> QString { return {}; });
+        previewer.start(path, false, "name");
+
+        Theme theme(dir.filePath("theme"));
+        QQmlEngine engine;
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("translator", QVariantMap{{"language", "en"}});
+        engine.rootContext()->setContextProperty("previewer", &previewer);
+        QQmlComponent component(&engine, QUrl("qrc:/FolioUI/PreviewWindow.qml"));
+        std::unique_ptr<QObject> root(component.create());
+        QVERIFY2(root, qPrintable(component.errorString()));
+        auto *window = qobject_cast<QQuickWindow *>(root.get());
+        QVERIFY(window);
+        window->requestActivate();
+        QVERIFY(QTest::qWaitForWindowActive(window));
+        QQuickItem *body = nullptr;
+        QTRY_VERIFY((body = window->findChild<QQuickItem *>("previewText")) != nullptr);
+        QTRY_COMPARE(body->property("text").toString(), QString("before selected after"));
+        QVERIFY(QMetaObject::invokeMethod(body, "select", 7, 15));
+        QVERIFY(!body->hasActiveFocus());
+
+        auto *clipboard = QGuiApplication::clipboard();
+        clipboard->setText("previous clipboard contents");
+        window->setProperty("helpVisible", true);
+        QTest::keyClick(window, Qt::Key_C, Qt::ControlModifier);
+        QCoreApplication::processEvents();
+        QCOMPARE(clipboard->text(), QString("previous clipboard contents"));
+
+        window->setProperty("helpVisible", false);
+        QTest::keyClick(window, Qt::Key_C, Qt::ControlModifier);
+        QTRY_COMPARE(clipboard->text(), QString("selected"));
+        QVERIFY(!body->hasActiveFocus());
+
+        QVERIFY(QMetaObject::invokeMethod(body, "deselect"));
+        QTest::keyClick(window, Qt::Key_C, Qt::ControlModifier);
+        QCoreApplication::processEvents();
+        QCOMPARE(clipboard->text(), QString("selected"));
+    }
+
     void fileMenuAndPreviewWindowHandleInvalidLinks()
     {
         QTemporaryDir dir;
