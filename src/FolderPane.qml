@@ -364,7 +364,9 @@ FocusScope {
         function onActivateRequested() { if (pane.host) { pane.host.raise(); pane.host.requestActivate() } }
         // Work done (a folder of home's trashed, say) shows in the sidebar
         // at once, not at its next look in 15 seconds.
-        function onJobFinished() { places.refresh() }
+        // And the folders shown are counted again: what was put in one
+        // isn't a change to this folder, which lists it.
+        function onJobFinished() { places.refresh(); backend.folder.recount() }
         // A drive about to be formatted or burned is left first, by every
         // pane, and the sidebar shows it as it is afterwards.
         function onReleasing(root) { places.leave(root) }
