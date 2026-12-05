@@ -327,6 +327,11 @@ signals:
     void jobFinished();
     void clipboardChanged();
     void failed(const QString &message);
+    // Work was asked for, and nothing's in its way: what was said about
+    // the work before it has been read. Not said for what work goes on to
+    // by itself (an extraction placing what it unpacked), whose problems
+    // are still news.
+    void asked();
     // Files whose permissions setExecutable changed.
     void modesChanged(const QStringList &paths);
     void notice(const QString &notice);

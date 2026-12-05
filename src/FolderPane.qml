@@ -375,6 +375,11 @@ FocusScope {
         }
         function onFailed(message) { backend.showMessage(message) }
         function onNotice(notice) { backend.showNotice(notice) }
+        // Work asked for takes the last problem's place in the banner: a
+        // copy tried again isn't hidden under the one that failed. Only
+        // what's asked for does: an extraction's problems stay said while
+        // it goes on to place what it did unpack.
+        function onAsked() { backend.dismissMessage() }
         function onActivateRequested() { if (pane.host) { pane.host.raise(); pane.host.requestActivate() } }
         // Work done (a folder of home's trashed, say) shows in the sidebar
         // at once, not at its next look in 15 seconds.

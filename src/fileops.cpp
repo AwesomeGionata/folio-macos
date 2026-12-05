@@ -2942,8 +2942,10 @@ void FileOps::burn(const QString &image, const QString &id) {
 }
 
 bool FileOps::idle(Lane lane) {
-    if (m_busy.isEmpty() && !m_pending && canStart(lane))
+    if (m_busy.isEmpty() && !m_pending && canStart(lane)) {
+        emit asked();
         return true;
+    }
     emit failed(tr("Try again once the work under way is done."));
     return false;
 }
