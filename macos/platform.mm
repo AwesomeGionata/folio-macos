@@ -18,6 +18,10 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+void MacPaths::setNativeAppearance(bool light) {
+    NSApp.appearance = [NSAppearance appearanceNamed:light ? NSAppearanceNameAqua : NSAppearanceNameDarkAqua];
+}
+
 static NSURL *fileURL(const QString &path) {
     return [NSURL fileURLWithPath:path.toNSString()];
 }

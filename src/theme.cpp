@@ -263,6 +263,9 @@ void Theme::reload() {
 #endif
     armPathWatch(m_watcher, {parent, themeDir, themeDir + "/colors.toml", themeDir + "/shell.toml"}, true);
     const Palette palette = readPalette(themeDir + "/colors.toml");
+#ifdef Q_OS_MACOS
+    MacPaths::setNativeAppearance(palette.light);
+#endif
     if (palette.colors != m_colors || palette.light != m_light) {
         m_colors = palette.colors;
         m_light = palette.light;

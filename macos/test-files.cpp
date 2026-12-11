@@ -22,7 +22,8 @@ int main(int argc, char **argv) {
     FileOps ops;
     QString problem;
     QObject::connect(&ops, &FileOps::failed, [&](const QString &e){ problem = e; });
-    QString dest = ops.createFolder(home.path(), "destination");
+    const QString dest = home.filePath("destination");
+    check(ops.createFolder(home.path(), "destination").isEmpty(), "Could not create folder");
     check(QFileInfo(dest).isDir(), "New Folder failed");
     QFile src(home.filePath("source ü.txt"));
     check(src.open(QIODevice::WriteOnly) && src.write("original bytes") == 14, "Writing fixture");
@@ -37,7 +38,8 @@ int main(int argc, char **argv) {
     QFile copy(QDir(dest).filePath("source ü.txt"));
     check(copy.open(QIODevice::ReadOnly) && copy.readAll() == "original bytes", "Paste failed: " + problem);
     copy.close();
-    const QString renamed = ops.rename(copy.fileName(), "renamed.txt");
+    const QString renamed = QDir(dest).filePath("renamed.txt");
+    check(ops.rename(copy.fileName(), "renamed.txt").isEmpty(), "Could not rename copy");
     check(QFileInfo::exists(renamed) && QFileInfo::exists(src.fileName()), "Rename failed");
     check(!ops.appsFor(renamed).isEmpty(), "macOS provided no Open With handlers for a text file");
     const QString trashed = FileOps::trashOne(renamed, &problem);
