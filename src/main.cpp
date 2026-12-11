@@ -163,6 +163,9 @@ static void setUp(QGuiApplication &app) {
     QSettings::setDefaultFormat(QSettings::IniFormat);
     QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, MacPaths::data());
     qputenv("QML_DISK_CACHE_PATH", QFile::encodeName(MacPaths::cache() + "/qml"));
+    // Qt Quick otherwise writes a Metal pipeline cache shared with standalone Folio.
+    if (!MacPaths::managedRoot().isEmpty())
+        qputenv("QSG_RHI_DISABLE_DISK_CACHE", "1");
 #endif
     app.setWindowIcon(QIcon::fromTheme("folio"));
     QQuickStyle::setStyle("Material");
