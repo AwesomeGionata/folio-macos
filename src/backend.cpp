@@ -1,3 +1,4 @@
+#include "filestat.h"
 #include "backend.h"
 #include "fileops.h"
 #include "previewer.h"
@@ -201,7 +202,7 @@ struct FileStamp {
         struct stat st{};
         if (::stat(QFile::encodeName(path).constData(), &st) != 0)
             return {};
-        return {true, st.st_mtim.tv_sec, st.st_mtim.tv_nsec, st.st_size};
+        return {true, modifiedTime(st).tv_sec, modifiedTime(st).tv_nsec, st.st_size};
     }
     bool operator==(const FileStamp &other) const {
         return existed == other.existed
@@ -780,6 +781,41 @@ void Backend::describe(const QVariantMap &item, bool inTrash) {
             return read;
         read.insert("path", path);
         const QByteArray encoded = QFile::encodeName(path);
+#ifdef Q_OS_MACOS
+        mode_t mode = 0;
+        QDateTime created;
+        bool haveStat = false;
+        bool invalidLink = false;
+        QString resolvedKind = kind;
+        QString resolvedMime = mime;
+        struct stat st{};
+        if (::stat(encoded.constData(), &st) == 0) {
+            haveStat = true;
+            mode = st.st_mode;
+            read.insert("permissions", permissionsText(mode));
+            if (knownInvalidLink) {
+                const FolderModel::Entry fresh = FolderModel::entryFor(QFileInfo(path), QMimeDatabase());
+                resolvedKind = fresh.kind;
+                resolvedMime = fresh.mime;
+                read.insert("kind", fresh.kind);
+                read.insert("mime", fresh.mime);
+            }
+        } else {
+            const int err = errno;
+            if (::lstat(encoded.constData(), &st) == 0 && S_ISLNK(st.st_mode)) {
+                mode = st.st_mode;
+                haveStat = true;
+                invalidLink = true;
+                read.insert("mime", QStringLiteral("inode/symlink"));
+                read.insert("kind", FolderModel::linkKindForError(err));
+                read.insert("linkTarget", QFileInfo(path).readSymLink());
+            }
+        }
+        if (haveStat && !inTrash) {
+            created = invalidLink ? QFileInfo(path).fileTime(QFileDevice::FileBirthTime) : QFileInfo(path).birthTime();
+            if (created.isValid()) read.insert("created", created);
+        }
+#else
         struct statx stx{};
         bool haveStat = false;
         bool invalidLink = false;
@@ -811,6 +847,8 @@ void Backend::describe(const QVariantMap &item, bool inTrash) {
         if (haveStat && !inTrash && (stx.stx_mask & STATX_BTIME))
             read.insert("created", QDateTime::fromMSecsSinceEpoch(stx.stx_btime.tv_sec * 1000LL
                                                                   + stx.stx_btime.tv_nsec / 1000000LL));
+        const mode_t mode = stx.stx_mode;
+#endif
         if (inTrash) {
             read.insert("origin", FileOps::originalPath(path));
             read.insert("deleted", FileOps::deletedAt(path));
@@ -819,12 +857,12 @@ void Backend::describe(const QVariantMap &item, bool inTrash) {
             return read;
         // Whether opening this item unpacks it (matching Backend::open()):
         // a regular file whose name is an extractable archive and not in any trash.
-        if (haveStat && S_ISREG(stx.stx_mode) && !inTrash
+        if (haveStat && S_ISREG(mode) && !inTrash
             && FileOps::isExtractableName(path) && !FileOps::inTrash(path)) {
             read.insert("extractable", true);
         }
         // The type read is this file's alone: the pane believes it only for the path it was read from.
-        const bool isDir = resolvedKind == "folder" || (haveStat && S_ISDIR(stx.stx_mode));
+        const bool isDir = resolvedKind == "folder" || (haveStat && S_ISDIR(mode));
         if (!isDir && (resolvedMime.isEmpty() || resolvedMime == "application/octet-stream")) {
             const QString sniffed = FolderModel::typeByContent(path, QStringLiteral("application/octet-stream"));
             if (sniffed != "application/octet-stream") {
@@ -910,7 +948,7 @@ Backend::~Backend() {
 }
 
 QString Backend::trashPath() const {
-    return QDir::cleanPath(FileOps::homeTrash() + "/files");
+    return QDir::cleanPath(FileOps::trashFiles(FileOps::homeTrash()));
 }
 
 QString Backend::typedPath() const {

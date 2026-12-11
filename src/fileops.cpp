@@ -1,3 +1,5 @@
+#include "archivetool.h"
+#include "filestat.h"
 #include "fileops.h"
 #include "disks.h"
 #include "foldermodel.h"
@@ -35,8 +37,12 @@
 // GIO's headers use `signals` as a struct member, which Qt defines as a
 // keyword.
 #undef signals
+#ifndef Q_OS_MACOS
 #include <gio/gdesktopappinfo.h>
 #include <gio/gio.h>
+#else
+#include <copyfile.h>
+#endif
 #define signals Q_SIGNALS
 
 // What's been done and undone in this Folio, newest last, shared by every
@@ -53,6 +59,13 @@ static constexpr int stopCheckMs = 100;
 // change, so nothing is on the drive.
 static int s_working = 0;
 static bool s_inHistory = false, s_onDrive = false;
+
+bool FileOps::hasPendingOperations() {
+    if (s_working || s_inHistory || s_onDrive) return true;
+    for (const auto *ops : s_everyone)
+        if (!ops->m_queue.isEmpty() || !ops->m_busy.isEmpty() || !ops->m_sideWork.isEmpty()) return true;
+    return false;
+}
 
 static void tellEveryone() {
     for (FileOps *ops : s_everyone)
@@ -269,7 +282,10 @@ static bool copyFile(const QString &from, const QString &to, FileOps::Job *job, 
     if (source < 0 || !in.open(source, QIODevice::ReadOnly, QFileDevice::AutoCloseHandle)
         || !out.open(QIODevice::WriteOnly | QIODevice::NewOnly, in.permissions()))
         return false;
-    bool kernel = true, ok = true;
+    bool ok = true;
+#ifndef Q_OS_MACOS
+    bool kernel = true;
+#endif
     QByteArray buffer;
     for (;;) {
         if (job && job->cancelled) {
@@ -277,6 +293,7 @@ static bool copyFile(const QString &from, const QString &to, FileOps::Job *job, 
             break;
         }
         ssize_t n;
+#ifndef Q_OS_MACOS
         if (kernel) {
             n = copy_file_range(in.handle(), nullptr, out.handle(), nullptr, 8 << 20, 0);
             // Some drives (FUSE ones, files that say they're empty) answer
@@ -287,7 +304,9 @@ static bool copyFile(const QString &from, const QString &to, FileOps::Job *job, 
                 kernel = false;
                 continue;
             }
-        } else {
+        } else
+#endif
+        {
             // Read only what's there: a pipe with no writer yet reads as ended, and a silent one would hold the copy out of Stop's reach.
             pollfd waiting{in.handle(), POLLIN, 0};
             if (::poll(&waiting, 1, stopCheckMs) <= 0)
@@ -315,6 +334,11 @@ static bool copyFile(const QString &from, const QString &to, FileOps::Job *job, 
             (void)::futimens(out.handle(), times);
         }
     }
+#ifdef Q_OS_MACOS
+    // Preserve resource forks, Finder tags and ACLs before retiring a moved source.
+    if (ok && fcopyfile(in.handle(), out.handle(), nullptr, COPYFILE_XATTR | COPYFILE_ACL) != 0)
+        ok = false;
+#endif
     out.close();
     if (!ok)
         out.remove();
@@ -367,7 +391,7 @@ bool FileOps::copyRecursively(const QString &from, const QString &to, QString *e
         if (moved)
             *moved << step;
         if (job && known && step.inode != 0)
-            job->renumbered << Job::Renumbered{was.st_dev, was.st_ino, step.device, step.inode};
+            job->renumbered << Job::Renumbered{quint64(was.st_dev), was.st_ino, step.device, step.inode};
     };
     // An original that couldn't go leaves its copy as a copy, which undo
     // sends to the trash, so the folder made for it can go too.
@@ -386,13 +410,13 @@ bool FileOps::copyRecursively(const QString &from, const QString &to, QString *e
             *made = true;
         if (move) {
             if (known)
-                setModifiedTime(to, was.st_mtim);
+                setModifiedTime(to, modifiedTime(was));
             QFile::remove(from) ? went() : left();
         }
         return true;
     }
     if (!info.isDir()) {
-        if (!copyFile(from, to, job, known && S_ISREG(was.st_mode) ? &was.st_mtim : nullptr)) {
+        if (!copyFile(from, to, job, known && S_ISREG(was.st_mode) ? &modifiedTime(was) : nullptr)) {
             // Stopped when asked: that's not a problem to report.
             if (!job || !job->cancelled)
                 *error = QObject::tr("Couldn't copy %1.").arg(info.fileName());
@@ -430,7 +454,7 @@ bool FileOps::copyRecursively(const QString &from, const QString &to, QString *e
         struct stat now;
         if (::lstat(QFile::encodeName(to).constData(), &now) == 0) {
             folder.mode = now.st_mode;
-            folder.modified = now.st_mtim;
+            folder.modified = modifiedTime(now);
         }
         *moved << identified(folder) << inside;
     };
@@ -452,7 +476,7 @@ bool FileOps::copyRecursively(const QString &from, const QString &to, QString *e
             counter->done.fetch_add(1);
     }
     if (move && known)
-        setModifiedTime(to, was.st_mtim);
+        setModifiedTime(to, modifiedTime(was));
     QFile::setPermissions(to, info.permissions());
     // Only once it's empty: what turned up in it while the rest moved was
     // never copied, so it stays where it is, and the folder with it.
@@ -536,7 +560,11 @@ static bool inside(const QString &folder, const QString &path) {
 static bool renameNoReplace(const QString &from, const QString &to) {
     const QByteArray source = QFile::encodeName(from), target = QFile::encodeName(to);
     if (!FileOps::drivesRefuseNoReplace
+#ifdef Q_OS_MACOS
+        && renamex_np(source.constData(), target.constData(), RENAME_EXCL) == 0)
+#else
         && renameat2(AT_FDCWD, source.constData(), AT_FDCWD, target.constData(), RENAME_NOREPLACE) == 0)
+#endif
         return true;
     if (!FileOps::drivesRefuseNoReplace && errno != EINVAL)
         return false;
@@ -724,7 +752,7 @@ static bool merge(const QString &from, const QString &to, bool move, QString *er
         FileOps::Step removed{false, from, {}};
         removed.folder = removed.gone = true;
         removed.mode = before.st_mode;
-        removed.modified = before.st_mtim;
+        removed.modified = modifiedTime(before);
         removed.device = before.st_dev;
         removed.inode = before.st_ino;
         removed.type = before.st_mode & S_IFMT;
@@ -1388,7 +1416,7 @@ template <typename OnLine>
 static bool runBsdtar(const QStringList &args, FileOps::Job &job, OnLine onLine, bool *started, QByteArray *trailing) {
     QProcess bsdtar;
     bsdtar.setProcessChannelMode(QProcess::MergedChannels);
-    bsdtar.start("bsdtar", args);
+    bsdtar.start(archiveTool(), args);
     *started = bsdtar.waitForStarted();
     if (!*started)
         return false;
@@ -1544,7 +1572,11 @@ void FileOps::setExecutable(const QStringList &paths, bool on) {
     for (const QString &path : paths) {
         // Looked at and changed through one handle, so a link put anywhere
         // in the path after the menu opened can't send the change elsewhere.
+#ifdef Q_OS_MACOS
+        const int fd = ::open(QFile::encodeName(path).constData(), O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
+#else
         const int fd = ::open(QFile::encodeName(path).constData(), O_PATH | O_NOFOLLOW | O_CLOEXEC);
+#endif
         struct stat st;
         // One gone or out of reach since the menu opened says why; a
         // folder, link or someone else's file is just left alone.
@@ -1563,7 +1595,11 @@ void FileOps::setExecutable(const QStringList &paths, bool on) {
         const mode_t read = st.st_mode & (S_IRUSR | S_IRGRP | S_IROTH);
         const mode_t mode = on ? (st.st_mode | read >> 2) : (st.st_mode & ~(S_IXUSR | S_IXGRP | S_IXOTH));
         // fchmod() can't take an O_PATH handle; its /proc link can be changed.
+#ifdef Q_OS_MACOS
+        const bool done = ::fchmod(fd, mode & 07777) == 0;
+#else
         const bool done = ::chmod(("/proc/self/fd/" + QByteArray::number(fd)).constData(), mode & 07777) == 0;
+#endif
         const int why = errno;
         ::close(fd);
         if (done)
@@ -1842,6 +1878,13 @@ void FileOps::trash(const QStringList &paths) {
 }
 
 QStringList FileOps::trashedFrom(const QString &original) {
+#ifdef Q_OS_MACOS
+    QStringList found;
+    for (const QString &dir : trashDirs())
+        for (const QFileInfo &item : QDir(dir).entryInfoList(QDir::AllEntries | QDir::Hidden | QDir::NoDotAndDotDot))
+            if (originalPath(item.absoluteFilePath()) == original) found << item.absoluteFilePath();
+    return found;
+#else
     const QString name = QFileInfo(original).fileName();
     QStringList found;
     for (const QString &dir : trashDirs())
@@ -1850,6 +1893,7 @@ QStringList FileOps::trashedFrom(const QString &original) {
                 && originalPath(dir + "/files/" + note.chopped(10)) == original)
                 found << dir + "/files/" + note.chopped(10);
     return found;
+#endif
 }
 
 // Deletion times count only seconds, so two trashed in one can tie: what
@@ -1873,6 +1917,7 @@ QString FileOps::trashedSince(const QString &original, const QStringList &before
 // the same time, then goes in, as the freedesktop Trash spec has it. Other
 // drives' trash folders, with their own rules, are GIO's to fill, and the
 // item is looked for there once it's gone.
+#ifndef Q_OS_MACOS
 QString FileOps::trashOne(const QString &path, QString *error) {
     const QFileInfo item(path);
     const QString trash = homeTrash();
@@ -1980,6 +2025,8 @@ QString FileOps::infoFileFor(const QString &trashedPath) {
     return !dir.isEmpty() && folder == dir + "/files" ? dir + "/info/" + item.fileName() + ".trashinfo" : QString();
 }
 
+#endif
+
 QString FileOps::originalPath(const QString &trashedPath) {
     QFile info(infoFileFor(trashedPath));
     if (info.fileName().isEmpty() || !info.open(QIODevice::ReadOnly))
@@ -2010,6 +2057,7 @@ QDateTime FileOps::deletedAt(const QString &trashedPath) {
 }
 
 QString FileOps::restoreOne(const QString &trashedPath, QString *error, Job *job) {
+    const QString note = infoFileFor(trashedPath);
     const QString original = originalPath(trashedPath);
     if (original.isEmpty()) {
         *error = tr("%1 has no record of where it came from.").arg(QFileInfo(trashedPath).fileName());
@@ -2024,7 +2072,7 @@ QString FileOps::restoreOne(const QString &trashedPath, QString *error, Job *job
     // A link is made again rather than renamed, which across drives would
     // copy what it leads to.
     if (!QFileInfo(trashedPath).isSymLink() && QFile::rename(trashedPath, destination)) {
-        QFile::remove(infoFileFor(trashedPath));
+        if (!note.isEmpty()) QFile::remove(note);
         return destination;
     }
     // Across drives (rare: trash lives on the item's own drive), it moves
@@ -2043,23 +2091,24 @@ QString FileOps::restoreOne(const QString &trashedPath, QString *error, Job *job
         *error = tr("Restored %1, but couldn't remove it from the trash.").arg(QFileInfo(trashedPath).fileName());
         return {};
     }
-    QFile::remove(infoFileFor(trashedPath));
+    if (!note.isEmpty()) QFile::remove(note);
     return destination;
 }
 
 bool FileOps::deleteTrashed(const QString &trashedPath) {
     const QFileInfo item(trashedPath);
+    const QString note = infoFileFor(trashedPath);
     const bool removed = item.isDir() && !item.isSymLink() ? QDir(trashedPath).removeRecursively()
                                                            : QFile::remove(trashedPath);
     // The note goes once its item is gone, so what's left can be restored.
-    if (const QString note = infoFileFor(trashedPath); removed && !note.isEmpty())
+    if (removed && !note.isEmpty())
         QFile::remove(note);
     return removed;
 }
 
 int FileOps::emptyTrashDir(const QString &trashDir, Job *job) {
     int count = 0;
-    const QDir files(trashDir + "/files");
+    const QDir files(trashFiles(trashDir));
     for (const QFileInfo &item : files.entryInfoList(QDir::AllEntries | QDir::NoDotAndDotDot | QDir::Hidden | QDir::System)) {
         if (job && job->cancelled)
             break;
@@ -2070,14 +2119,16 @@ int FileOps::emptyTrashDir(const QString &trashDir, Job *job) {
     }
     // The size cache goes too. A note without its item stays: something
     // being trashed gets its note first, so it may be on its way.
+#ifndef Q_OS_MACOS
     QFile::remove(trashDir + "/directorysizes");
+#endif
     return count;
 }
 
 int FileOps::trashCount() const {
     int count = 0;
     for (const QString &dir : trashDirs())
-        count += QDir(dir + "/files").entryList(QDir::AllEntries | QDir::NoDotAndDotDot | QDir::Hidden | QDir::System).size();
+        count += QDir(trashFiles(dir)).entryList(QDir::AllEntries | QDir::NoDotAndDotDot | QDir::Hidden | QDir::System).size();
     return count;
 }
 
@@ -2172,7 +2223,7 @@ void FileOps::emptyTrash() {
             const QStringList dirs = trashDirs();
             int total = 0;
             for (const QString &dir : dirs)
-                total += QDir(dir + "/files").entryList(QDir::AllEntries | QDir::NoDotAndDotDot | QDir::Hidden | QDir::System).size();
+                total += QDir(trashFiles(dir)).entryList(QDir::AllEntries | QDir::NoDotAndDotDot | QDir::Hidden | QDir::System).size();
             job.total = total;
             int count = 0;
             for (const QString &dir : dirs)
@@ -2599,6 +2650,7 @@ QVariantList FileOps::foldHandlerRepeats(QVariantList apps) {
     return apps;
 }
 
+#ifndef Q_OS_MACOS
 // App metadata lookups (g_app_info_get_all, g_app_info_get_all_for_type,
 // g_app_info_get_default_for_type) scan desktop files on disk and run on the
 // UI thread whenever the selection changes in Columns view. Cache them keyed
@@ -2619,9 +2671,9 @@ static quint64 s_appCacheEpoch = 0;
 static void appendStatStamp(QByteArray &out, const QString &path) {
     struct stat st{};
     if (::stat(QFile::encodeName(path).constData(), &st) == 0) {
-        out += QByteArray::number(qint64(st.st_mtim.tv_sec));
+        out += QByteArray::number(qint64(modifiedTime(st).tv_sec));
         out += ':';
-        out += QByteArray::number(qint64(st.st_mtim.tv_nsec));
+        out += QByteArray::number(qint64(modifiedTime(st).tv_nsec));
         out += ':';
         out += QByteArray::number(qint64(st.st_size));
     }
@@ -2885,6 +2937,8 @@ void FileOps::openTerminal(const QString &folder) {
     if (!QProcess::startDetached("xdg-terminal-exec", {"--dir=" + folder}, folder))
         emit failed(tr("Couldn't start a terminal: xdg-terminal-exec isn't installed."));
 }
+
+#endif
 
 QVariantMap FileOps::driveAt(const QString &root) const {
     for (const Disk &disk : Disks::instance()->list())

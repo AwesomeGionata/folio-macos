@@ -15,7 +15,11 @@
 #include <algorithm>
 #include <cmath>
 #include <utility>
+#ifdef Q_OS_MACOS
+#include "../macos/paths.h"
+#else
 #include <fontconfig/fontconfig.h>
+#endif
 
 namespace {
 
@@ -248,10 +252,17 @@ void Theme::reload() {
     // A theme switch replaces symlinks and files, so watch the parents too and
     // re-arm after every change. Watching the nearest existing ancestor means
     // installing Omarchy later works without restarting the app.
-    armPathWatch(m_watcher, {m_directory, m_directory + "/theme", m_directory + "/theme/colors.toml",
-                             m_directory + "/theme/shell.toml"}, true);
-
-    const Palette palette = readPalette(m_directory + "/theme/colors.toml");
+    QString parent = m_directory;
+    QString themeDir = parent + "/theme";
+#ifdef Q_OS_MACOS
+    const QString managed = MacPaths::managedRoot();
+    if (!managed.isEmpty()) {
+        parent = managed + "/desktop";
+        themeDir = parent + "/current";
+    }
+#endif
+    armPathWatch(m_watcher, {parent, themeDir, themeDir + "/colors.toml", themeDir + "/shell.toml"}, true);
+    const Palette palette = readPalette(themeDir + "/colors.toml");
     if (palette.colors != m_colors || palette.light != m_light) {
         m_colors = palette.colors;
         m_light = palette.light;
@@ -305,6 +316,7 @@ qreal Theme::shellTextScale(const QString &shellConfig) {
     return 0;
 }
 
+#ifndef Q_OS_MACOS
 static QString matchFamily(FcConfig *config, const QString &family) {
     QString resolved = family;
     if (FcPattern *pattern = FcNameParse(reinterpret_cast<const FcChar8 *>(family.toUtf8().constData()))) {
@@ -334,6 +346,8 @@ QString Theme::resolveFamily(const QString &family) {
     return resolved;
 }
 
+#endif
+
 void Theme::watchFontConfigs(const QString &rearmPrefix) {
     // omarchy-font-set rewrites ~/.config/fontconfig/fonts.conf and
     // omarchy-display-text-size replaces ~/.config/omarchy/shell.toml via
@@ -347,6 +361,10 @@ void Theme::watchFontConfigs(const QString &rearmPrefix) {
 }
 
 void Theme::followSystemFont() {
+#ifdef Q_OS_MACOS
+    m_followingFont = true;
+    readSystemFont(false);
+#else
     m_followingFont = true;
     m_fontDebounce.setSingleShot(true);
     m_fontDebounce.setInterval(80);
@@ -385,6 +403,7 @@ void Theme::followSystemFont() {
     // At startup Qt has already loaded the current fontconfig; only live
     // changes need to parse fontconfig and all system fonts afresh.
     readSystemFont(false);
+#endif
 }
 
 bool Theme::eventFilter(QObject *watched, QEvent *event) {
@@ -405,6 +424,17 @@ qreal Theme::effectiveTextScale(qreal fixedPoints) const {
     return textScaleFor(points);
 }
 
+#ifdef Q_OS_MACOS
+void Theme::readSystemFont(bool) {
+    const QString preferred = QStringLiteral("JetBrainsMonoNL Nerd Font");
+    m_fontFamily = QFontDatabase::families().contains(preferred) ? preferred
+                 : QFontDatabase::systemFont(QFontDatabase::FixedFont).family();
+    QFont font(m_fontFamily);
+    font.setPixelSize(designPixels);
+    QGuiApplication::setFont(font);
+    emit fontChanged();
+}
+#else
 void Theme::readSystemFont(bool reloadConfig) {
     const QFont fixed = QFontDatabase::systemFont(QFontDatabase::FixedFont);
     // A size-only update keeps the family last resolved: the configuration
@@ -432,3 +462,5 @@ void Theme::readSystemFont(bool reloadConfig) {
         emit fontChanged();
     }
 }
+
+#endif

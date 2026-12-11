@@ -24,24 +24,37 @@ find_package(Qt6 REQUIRED COMPONENTS Core Gui Network Qml Quick QuickControls2 D
 # explicitly so Wayland xdg-foreign-v2 support stays enabled.
 set(QT_NO_PRIVATE_MODULE_WARNING ON)
 find_package(Qt6 QUIET OPTIONAL_COMPONENTS GuiPrivate)
-if(BUILD_TESTING)
+if(BUILD_TESTING AND NOT APPLE)
   find_package(Qt6 REQUIRED COMPONENTS Test)
 endif()
-find_package(PkgConfig REQUIRED)
-pkg_check_modules(GIO REQUIRED IMPORTED_TARGET gio-2.0 gio-unix-2.0)
-pkg_check_modules(FONTCONFIG REQUIRED IMPORTED_TARGET fontconfig)
-pkg_check_modules(WAYLAND_CLIENT IMPORTED_TARGET wayland-client)
+if(APPLE)
+  enable_language(OBJCXX)
+else()
+  find_package(PkgConfig REQUIRED)
+  pkg_check_modules(GIO REQUIRED IMPORTED_TARGET gio-2.0 gio-unix-2.0)
+  pkg_check_modules(FONTCONFIG REQUIRED IMPORTED_TARGET fontconfig)
+  pkg_check_modules(WAYLAND_CLIENT IMPORTED_TARGET wayland-client)
+endif()
 find_package(ZLIB REQUIRED)
 
 # Everything but main.cpp, shared by the app and the tests, so a new source
 # file in src/ needs no line here.
 file(GLOB folio_sources CONFIGURE_DEPENDS src/*.cpp src/*.h)
 list(REMOVE_ITEM folio_sources ${CMAKE_SOURCE_DIR}/src/main.cpp)
+if(APPLE)
+  list(REMOVE_ITEM folio_sources ${CMAKE_SOURCE_DIR}/src/mounter.cpp)
+  list(APPEND folio_sources macos/platform.mm)
+endif()
 add_library(folio_core STATIC ${folio_sources})
 target_include_directories(folio_core PUBLIC src)
 target_link_libraries(folio_core PUBLIC
   Qt6::Core Qt6::Gui Qt6::Network Qt6::Qml Qt6::Quick Qt6::QuickControls2 Qt6::DBus Qt6::Concurrent
-  PkgConfig::GIO PkgConfig::FONTCONFIG ZLIB::ZLIB)
+  ZLIB::ZLIB)
+if(APPLE)
+  target_link_libraries(folio_core PUBLIC "-framework AppKit" "-framework UniformTypeIdentifiers")
+else()
+  target_link_libraries(folio_core PUBLIC PkgConfig::GIO PkgConfig::FONTCONFIG)
+endif()
 if(WAYLAND_CLIENT_FOUND AND TARGET Qt6::GuiPrivate)
   target_link_libraries(folio_core PUBLIC Qt6::GuiPrivate PkgConfig::WAYLAND_CLIENT)
   target_compile_definitions(folio_core PRIVATE FOLIO_WAYLAND_FOREIGN=1)
@@ -84,7 +97,13 @@ qt_add_resources(folio_core "folio_assets"
   FILES src/omarchy.svg ${folio_i18n_files}
 )
 
-add_executable(folio src/main.cpp)
+if(APPLE)
+  add_executable(folio MACOSX_BUNDLE src/main.cpp)
+  set_target_properties(folio PROPERTIES OUTPUT_NAME Folio MACOSX_BUNDLE_GUI_IDENTIFIER org.omarchyfy.Folio
+    MACOSX_BUNDLE_BUNDLE_NAME Folio MACOSX_BUNDLE_SHORT_VERSION_STRING 0.8.7 MACOSX_BUNDLE_BUNDLE_VERSION 1)
+else()
+  add_executable(folio src/main.cpp)
+endif()
 target_link_libraries(folio PRIVATE folio_core)
 
 # Where an installed Folio finds its bundled plugins: /usr/share/folio/plugins
@@ -92,7 +111,12 @@ target_link_libraries(folio PRIVATE folio_core)
 target_compile_definitions(folio_core PRIVATE
   FOLIO_PACKAGED_PLUGINS="${CMAKE_INSTALL_FULL_DATADIR}/folio/plugins")
 
-if(BUILD_TESTING)
+if(BUILD_TESTING AND APPLE)
+  enable_testing()
+  add_executable(test_macos_files macos/test-files.cpp)
+  target_link_libraries(test_macos_files PRIVATE folio_core)
+  add_test(NAME test_macos_files COMMAND test_macos_files)
+elseif(BUILD_TESTING)
   # The tests compile the same sources, run offscreen, and read the QML they
   # check straight from src/, or whole windows from the resources.
   enable_testing()
@@ -123,7 +147,7 @@ endif()
 # `cmake --install build` (with DESTDIR for a package) puts Folio where a
 # package does, so a packager needs no list of files of their own. Tests stay
 # out of it.
-install(TARGETS folio RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+install(TARGETS folio BUNDLE DESTINATION . RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 install(FILES share/folio.desktop share/folio-chooser.desktop DESTINATION ${CMAKE_INSTALL_DATADIR}/applications)
 # Other apps' Open and Save dialogs: `folio chooser` is an xdg-desktop-portal
 # FileChooser backend, which D-Bus starts on demand.

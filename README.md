@@ -1,5 +1,7 @@
 # Files
 
+This fork ports Omarchy’s file manager to macOS. Download the prebuilt universal **Folio.app** from [Releases](https://github.com/AwesomeGionata/folio-macos/releases/latest). See the [macOS build and platform notes](macos/README.md).
+
 ![Files showing a folder of photos in the grid](docs/grid.png)
 
 Files (`folio`) is Omarchy's file manager. It's one quiet window that follows your Omarchy theme and language, works from the keyboard, and never crawls your home folder in the background: folders are read when you open them, and thumbnails are made when a tile needs one, shared with every other app through `~/.cache/thumbnails`.

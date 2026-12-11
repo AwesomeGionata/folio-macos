@@ -1,3 +1,4 @@
+#include "filestat.h"
 #include "foldermodel.h"
 #include "fileops.h"
 
@@ -38,9 +39,20 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <sys/stat.h>
+#ifdef Q_OS_MACOS
+#include "../macos/paths.h"
+#endif
+static QString folioStorage() {
+#ifdef Q_OS_MACOS
+    return MacPaths::data();
+#else
+    return QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation);
+#endif
+}
+
 
 static QString desktopRecentFile() {
-    return QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation)
+    return folioStorage()
         + QStringLiteral("/recently-used.xbel");
 }
 
@@ -655,8 +667,8 @@ FolderModel::Entry entryFromStat(const QString &name, const QString &fullPath, c
     e.isDir = st && S_ISDIR(st->st_mode);
     e.size = brokenLink ? -1 : (!st || e.isDir) ? 0 : qint64(st->st_size);
     if (st)
-        e.modified = QDateTime::fromMSecsSinceEpoch(qint64(st->st_mtim.tv_sec) * 1000LL
-                                                    + qint64(st->st_mtim.tv_nsec) / 1000000LL,
+        e.modified = QDateTime::fromMSecsSinceEpoch(qint64(modifiedTime(*st).tv_sec) * 1000LL
+                                                    + qint64(modifiedTime(*st).tv_nsec) / 1000000LL,
                                                     QTimeZone::UTC);
     if (e.isDir) {
         e.mime = QStringLiteral("inode/directory");
@@ -1013,7 +1025,7 @@ QVector<FolderModel::Entry> FolderModel::list(const QString &path, bool showHidd
 }
 
 bool FolderModel::isTrash(const QString &path) {
-    return path == QDir::cleanPath(FileOps::homeTrash() + "/files");
+    return path == QDir::cleanPath(FileOps::trashFiles(FileOps::homeTrash()));
 }
 
 QVector<FolderModel::Entry> FolderModel::listTrash(const QStringList &trashDirs, const QString &query, bool showHidden,
@@ -1028,8 +1040,8 @@ QVector<FolderModel::Entry> FolderModel::listTrash(const QStringList &trashDirs,
             return {};
         if (!query.isEmpty() && entries.size() >= limit)
             break;
-        entries += query.isEmpty() ? list(dir + "/files", showHidden, sort, nullptr, stop, locale, foldersFirst)
-                                   : search(dir + "/files", query, showHidden, sort, stop, limit - entries.size(), locale, filter, {}, foldersFirst);
+        entries += query.isEmpty() ? list(FileOps::trashFiles(dir), showHidden, sort, nullptr, stop, locale, foldersFirst)
+                                   : search(FileOps::trashFiles(dir), query, showHidden, sort, stop, limit - entries.size(), locale, filter, {}, foldersFirst);
     }
     sortEntries(entries, sort, locale, foldersFirst);
     return entries;
@@ -1615,7 +1627,7 @@ QVector<FolderModel::Entry> FolderModel::listItems(const QVariantList &items, co
 }
 
 QString FolderModel::recentFile() {
-    return QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation)
+    return folioStorage()
         + QStringLiteral("/folio/recently-used.xbel");
 }
 
@@ -1996,8 +2008,8 @@ void FolderModel::reload() {
         pruneSelection();
         // Every drive's trash is watched while the trash is shown, as the home one is.
         for (const QString &dir : trashDirs.mid(1))
-            if (!m_watcher.directories().contains(dir + "/files"))
-                m_watcher.addPath(dir + "/files");
+            if (!m_watcher.directories().contains(FileOps::trashFiles(dir)))
+                m_watcher.addPath(FileOps::trashFiles(dir));
         setError(error);
         setLoading(false);
         emit loaded();

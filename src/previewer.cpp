@@ -1,3 +1,4 @@
+#include "archivetool.h"
 #include "previewer.h"
 
 #include "fileops.h"
@@ -120,7 +121,7 @@ QString Previewer::archiveNames(const QString &path, int shown, bool *ok,
     bsdtar.setChildProcessModifier([] { ::setpgid(0, 0); });
     // Pass a dummy passphrase so encrypted archives fail instead of opening
     // /dev/tty; an absolute path is never read as an option or "-" for stdin.
-    bsdtar.start("bsdtar", {"--passphrase", "folio", "-tf", QFileInfo(path).absoluteFilePath()});
+    bsdtar.start(archiveTool(), {"--passphrase", "folio", "-tf", QFileInfo(path).absoluteFilePath()});
     // Read as it comes, and stopped once there's enough to show: a huge
     // listing is never held whole, nor waited out.
     const QDeadlineTimer deadline(5000);

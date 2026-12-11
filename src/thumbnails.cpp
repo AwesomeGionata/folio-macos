@@ -27,6 +27,17 @@
 #include <csignal>
 #include <type_traits>
 #include <unistd.h>
+#ifdef Q_OS_MACOS
+#include "../macos/paths.h"
+#endif
+static QString folioStorage() {
+#ifdef Q_OS_MACOS
+    return MacPaths::cache();
+#else
+    return QStandardPaths::writableLocation(QStandardPaths::GenericCacheLocation);
+#endif
+}
+
 
 namespace {
 
@@ -154,7 +165,7 @@ bool run(QProcess &process, const QString &program, const QStringList &args, int
 Thumbnails::Thumbnails(const QString &cacheDirectory, const QStringList &thumbnailerDirectories,
                        const QString &remoteRoot, int patience)
     : m_cache(cacheDirectory.isEmpty()
-                  ? QStandardPaths::writableLocation(QStandardPaths::GenericCacheLocation) + "/thumbnails"
+                  ? folioStorage() + "/thumbnails"
                   : cacheDirectory),
       m_sharpRoot(QFileInfo(m_cache).absolutePath() + "/folio/sharp/"),
       m_remoteRoot(remoteRoot.isEmpty() ? Mounter::root() : remoteRoot),

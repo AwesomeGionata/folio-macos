@@ -291,7 +291,15 @@ public:
     // Whether the item at `path` is on the drive `folder` is on.
     static bool sameDrive(const QString &path, const QString &folder);
     // The home trash, where g_file_trash puts things: $XDG_DATA_HOME/Trash.
+    static bool hasPendingOperations();
     static QString homeTrash();
+    static QString trashFiles(const QString &dir) {
+#ifdef Q_OS_MACOS
+        return dir;
+#else
+        return dir + "/files";
+#endif
+    }
     // The trash folders: the home one, then each mounted drive's own.
     static QStringList trashDirs();
     // For an item directly in a trash's files folder: its note. Empty for

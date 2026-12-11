@@ -1,6 +1,11 @@
 // folio — Omarchy's file manager: airy, keyboard-first, and following the theme.
 
 #include <QDir>
+#ifdef Q_OS_MACOS
+#include "../macos/paths.h"
+#include "fileops.h"
+#include <QSettings>
+#endif
 #include <QEventLoopLocker>
 #include <QFileInfo>
 #include <QGuiApplication>
@@ -154,6 +159,11 @@ static void setUp(QGuiApplication &app) {
     app.setApplicationName("folio");
     // Settings (the chosen view) go to ~/.config/folio/folio.conf.
     app.setOrganizationName("folio");
+#ifdef Q_OS_MACOS
+    QSettings::setDefaultFormat(QSettings::IniFormat);
+    QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, MacPaths::data());
+    qputenv("QML_DISK_CACHE_PATH", QFile::encodeName(MacPaths::cache() + "/qml"));
+#endif
     app.setWindowIcon(QIcon::fromTheme("folio"));
     QQuickStyle::setStyle("Material");
     // Creatable too: the column view lists each folder on the way here.
@@ -317,6 +327,18 @@ int main(int argc, char *argv[]) {
 
     // Inspect arguments after QGuiApplication has stripped Qt's own flags
     // (`-platform`, `-reverse`, etc.).
+#ifdef Q_OS_MACOS
+    QTimer restore;
+    const QString root = MacPaths::managedRoot();
+    if (!root.isEmpty()) {
+        restore.setInterval(700);
+        QObject::connect(&restore, &QTimer::timeout, &app, [&] {
+            if (QFileInfo::exists(root + "/work/close-folio") && !FileOps::hasPendingOperations())
+                app.quit();
+        });
+        restore.start();
+    }
+#endif
     const QStringList args = app.arguments().mid(1);
     const bool chooser = !args.isEmpty() && args.first() == "chooser";
     if (!chooser && !args.isEmpty() && args.first() == "preview")
@@ -390,7 +412,9 @@ int main(int argc, char *argv[]) {
     const QString start = Windows::startPath(target, &select);
     if (!windows->open(start, select))
         return 1;
+#ifndef Q_OS_MACOS
     FileManager1::registerOn(windows);
+#endif
 
     return app.exec();
 }

@@ -25,6 +25,17 @@
 #include <cstdio>
 #include <signal.h>
 #include <unistd.h>
+#ifdef Q_OS_MACOS
+#include "../macos/paths.h"
+#endif
+static QString folioStorage() {
+#ifdef Q_OS_MACOS
+    return MacPaths::data();
+#else
+    return QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation);
+#endif
+}
+
 
 namespace {
 
@@ -206,7 +217,7 @@ QStringList Plugins::defaultFolders() {
     if (packaged.isEmpty())
         packaged = QFileInfo::exists(checkout + "/CMakeLists.txt") ? QDir::cleanPath(checkout + "/plugins")
                                                               : QStringLiteral(FOLIO_PACKAGED_PLUGINS);
-    return {packaged, QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation) + "/folio/plugins"};
+    return {packaged, folioStorage() + "/folio/plugins"};
 }
 
 std::optional<Plugins::Manifest> Plugins::parseManifest(const QByteArray &json, QString *error) {

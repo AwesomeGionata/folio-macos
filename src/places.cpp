@@ -19,6 +19,17 @@
 #include <QtConcurrent>
 #include <algorithm>
 #include <memory>
+#ifdef Q_OS_MACOS
+#include "../macos/paths.h"
+#endif
+static QString folioStorage() {
+#ifdef Q_OS_MACOS
+    return MacPaths::data();
+#else
+    return QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation);
+#endif
+}
+
 
 namespace {
 
@@ -95,9 +106,15 @@ bool isBlockDevice(const QString &device) {
 // block device (not loop or zram), not a pseudo-filesystem, and not mounted
 // where the system lives.
 bool isPhysicalMount(const QString &root, const QString &device, const QString &type) {
+#ifdef Q_OS_MACOS
+    Q_UNUSED(device);
+    Q_UNUSED(type);
+    return root.startsWith("/Volumes/");
+#else
     static const QStringList pseudo{"tmpfs", "devtmpfs", "squashfs", "overlay", "ramfs", "fuse.portal",
                                     "fuse.gvfsd-fuse", "efivarfs", "autofs"};
     return isBlockDevice(device) && !Disks::isSystemMount(root) && !pseudo.contains(type);
+#endif
 }
 
 // Whether two device paths name the same block device (directly, or through
@@ -216,12 +233,12 @@ void Places::refreshPlaces() {
     // Views: lists that aren't a folder of their own. The sidebar names
     // them, so a language switch renames them at once.
     m_views = {QVariantMap{{"path", FolderModel::recentPath()}, {"icon", "recent"}},
-               QVariantMap{{"path", QDir::cleanPath(FileOps::homeTrash() + "/files")}, {"icon", "trash"}}};
+               QVariantMap{{"path", QDir::cleanPath(FileOps::trashFiles(FileOps::homeTrash()))}, {"icon", "trash"}}};
 }
 
 QString Places::configPath() const {
     // Tests use a temporary home, whose settings live inside it.
-    return m_realHome ? QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation)
+    return m_realHome ? folioStorage()
                       : m_home + "/.config";
 }
 
@@ -744,8 +761,10 @@ QList<Places::Mount> Places::mountsForDisks(const QList<Disk> &disks, const QLis
 }
 
 QList<Places::Mount> Places::readMounts() {
+#ifndef Q_OS_MACOS
     const QList<Disk> disks = Disks::instance()->list();
     const QString systemDevice = QString::fromUtf8(QStorageInfo::root().device());
+#endif
 
     // Resolve stacked mounts from the full mount table first, so a covering
     // non-physical mount (tmpfs, network share) hides the block device beneath
@@ -774,7 +793,11 @@ QList<Places::Mount> Places::readMounts() {
         mount.free = v.isReadOnly() ? -1 : v.bytesAvailable();
         mounted << mount;
     }
+#ifdef Q_OS_MACOS
+    return mounted;
+#else
     return mountsForDisks(disks, mounted, systemDevice);
+#endif
 }
 
 void Places::refreshDevices() {
