@@ -665,6 +665,10 @@ FolderModel::Entry entryFromStat(const QString &name, const QString &fullPath, c
     e.path = fullPath;
     const bool brokenLink = st && S_ISLNK(st->st_mode);
     e.isDir = st && S_ISDIR(st->st_mode);
+#ifdef Q_OS_MACOS
+    if (e.isDir && name.contains(QLatin1Char('.')) && QFileInfo(fullPath).isBundle())
+        e.isDir = false;
+#endif
     e.size = brokenLink ? -1 : (!st || e.isDir) ? 0 : qint64(st->st_size);
     if (st)
         e.modified = QDateTime::fromMSecsSinceEpoch(qint64(modifiedTime(*st).tv_sec) * 1000LL
@@ -1066,6 +1070,10 @@ FolderModel::Entry FolderModel::entryFor(const QFileInfo &info, const QMimeDatab
     e.name = info.fileName();
     e.path = path;
     e.isDir = info.isDir();
+#ifdef Q_OS_MACOS
+    if (e.isDir && info.isBundle())
+        e.isDir = false;
+#endif
     e.size = e.isDir ? 0 : info.size();
     e.modified = info.lastModified();
     e.mime = e.isDir ? QStringLiteral("inode/directory")

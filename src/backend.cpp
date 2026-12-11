@@ -402,6 +402,14 @@ void Backend::open(const QString &path) {
         return;
     }
     const QFileInfo info(path);
+#ifdef Q_OS_MACOS
+    // Launch application and document packages through their native handler.
+    if (info.isBundle()) {
+        if (const QString problem = FileOps::openInDefaultApp(path); !problem.isEmpty())
+            setMessage(problem);
+        return;
+    }
+#endif
     if (FolderModel::isView(path) || info.isDir()) {
         navigate(path);
         return;
