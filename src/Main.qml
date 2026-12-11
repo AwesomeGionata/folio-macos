@@ -15,8 +15,10 @@ ApplicationWindow {
     // A file chooser's window is a dialog, the size of GTK's.
     width: chooser ? 875 : 1280
     height: chooser ? 600 : 800
-    minimumWidth: 720
-    minimumHeight: 460
+    // AppKit enforces these limits even when a tiling manager sets the frame.
+    readonly property bool macBrowser: Qt.platform.os === "osx" && !chooser
+    minimumWidth: macBrowser ? 360 : 720
+    minimumHeight: macBrowser ? 240 : 460
     visible: true
     // The backend's title (Home, Trash) is translated in C++, which
     // retranslating QML doesn't redo, so the language is read here too.
@@ -187,7 +189,9 @@ ApplicationWindow {
                 id: sidebar
                 pane: win.activePane
                 Layout.topMargin: parent.parent.barHeight
-                Layout.preferredWidth: Math.round(190 * theme.textScale)
+                Layout.preferredWidth: win.macBrowser
+                    ? Math.round(Math.min(190 * theme.textScale, win.width / 3))
+                    : Math.round(190 * theme.textScale)
                 Layout.fillHeight: true
             }
             Rectangle { Layout.topMargin: parent.parent.barHeight; Layout.fillHeight: true; implicitWidth: 1; color: Qt.alpha(theme.foreground, 0.12) }
