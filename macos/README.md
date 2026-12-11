@@ -8,7 +8,7 @@ Inside Folio, **Control + L** edits the path. **Control + 1**, **2** and **3** s
 
 ## Building
 
-Install the official universal Qt 6.10.3 macOS SDK with Qt Multimedia and Qt PDF. The build machine needs Apple’s developer tools, CMake, Ninja, Python 3.9 or later, and librsvg’s `rsvg-convert` for the application icon.
+Install the official universal Qt 6.10.3 macOS SDK with Qt Multimedia, Qt PDF and Qt Image Formats. The build machine needs Apple’s developer tools, CMake, Ninja, Python 3.9 or later, and librsvg’s `rsvg-convert` for the application icon.
 
 ```sh
 cmake -S . -B build -G Ninja -DCMAKE_PREFIX_PATH="$QT_PREFIX" \

@@ -26,7 +26,7 @@ iconutil -c icns "$stage/Folio.iconset" -o "$res/Folio.icns"
 cp "$root/LICENSE" "$res/licenses/Folio.txt"
 cp -R "$root/macos/licenses/." "$res/licenses/"
 cp "$root/macos/RUNTIME.md" "$res/licenses/"
-for component in qtbase qtdeclarative qtsvg qtpdf qtmultimedia; do
+for component in qtbase qtdeclarative qtsvg qtpdf qtmultimedia qtimageformats; do
     cp "$qt/sbom/$component"-*.source.spdx "$res/licenses/"
 done
 "$qt/bin/macdeployqt" "$app" "-qmldir=$root/src" -appstore-compliant
@@ -34,6 +34,8 @@ done
 rm -f "$app/Contents/PlugIns/multimedia/libffmpegmediaplugin.dylib"
 find "$app/Contents/PlugIns/sqldrivers" -name '*.dylib' ! -name libqsqlite.dylib -delete
 find "$app/Contents/Frameworks" -maxdepth 1 \( -name 'libav*.dylib' -o -name 'libsw*.dylib' \) -delete
+# Omarchy's wallpaper catalog uses WebP. Verify its decoder ships in the app.
+test -f "$app/Contents/PlugIns/imageformats/libqwebp.dylib"
 python3 "$root/macos/check-bundle.py" "$app"
 # Sign nested code from the inside out without a hardened runtime library restriction.
 # A distributor with a Developer ID can sign and notarize the resulting bundle.
