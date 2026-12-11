@@ -323,6 +323,10 @@ int main(int argc, char *argv[]) {
         preQt.chooserArgv.push_back(nullptr);
         appArgv = preQt.chooserArgv.data();
     }
+#ifdef Q_OS_MACOS
+    // Omarchyfy uses Command as Super, including Command+1 through Command+0.
+    QCoreApplication::setAttribute(Qt::AA_MacDontSwapCtrlAndMeta);
+#endif
     QGuiApplication app(appArgc, appArgv);
 
     // Inspect arguments after QGuiApplication has stripped Qt's own flags

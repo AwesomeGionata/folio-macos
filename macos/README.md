@@ -4,6 +4,8 @@ The macOS port uses Folio’s upstream Qt Quick interface, views, keyboard navig
 
 The app uses Launch Services for Open With, Apple’s Trash, and the mounted volumes under `/Volumes`. Folio can put back files it moved to Trash. macOS owns its application Open and Save panels. Linux disk formatting, image burning, GVfs/SFTP, and the XDG file chooser service are outside the macOS port.
 
+Inside Folio, **Control + L** edits the path. **Control + 1**, **2** and **3** switch among columns, list and grid. Command stays available for Omarchyfy workspace shortcuts.
+
 ## Building
 
 Install the official universal Qt 6.10.3 macOS SDK with Qt Multimedia and Qt PDF. The build machine needs Apple’s developer tools, CMake, Ninja, Python 3.9 or later, and librsvg’s `rsvg-convert` for the application icon.
