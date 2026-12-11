@@ -127,6 +127,9 @@ Palette readPalette(const QString &path) {
 Theme::Theme(const QString &directory, QObject *parent, const QString &hyprctl, const QString &events)
     : QObject(parent),
       m_directory(directory.isEmpty() ? QDir::homePath() + "/.local/state/omarchy/current" : directory) {
+#ifdef Q_OS_MACOS
+    m_followDesktopPalette = directory.isEmpty();
+#endif
     m_fontFamily = QGuiApplication::font().family();
     m_debounce.setSingleShot(true);
     m_debounce.setInterval(80);
@@ -254,14 +257,19 @@ void Theme::reload() {
     // installing Omarchy later works without restarting the app.
     QString parent = m_directory;
     QString themeDir = parent + "/theme";
+    QStringList paths{parent, themeDir, themeDir + "/colors.toml", themeDir + "/shell.toml"};
 #ifdef Q_OS_MACOS
-    const QString managed = MacPaths::managedRoot();
-    if (!managed.isEmpty()) {
-        parent = managed + "/desktop";
-        themeDir = parent + "/current";
+    if (m_followDesktopPalette) {
+        // All copies follow the desktop palette. Only the installed bundle shares
+        // the profile's settings and caches (see MacPaths::managedRoot).
+        const QString desktop = QDir::homePath() + "/.omarchyfy/desktop";
+        const QString current = desktop + "/current";
+        paths << desktop << current << current + "/colors.toml";
+        if (QFileInfo::exists(current + "/colors.toml"))
+            themeDir = current;
     }
 #endif
-    armPathWatch(m_watcher, {parent, themeDir, themeDir + "/colors.toml", themeDir + "/shell.toml"}, true);
+    armPathWatch(m_watcher, paths, true);
     const Palette palette = readPalette(themeDir + "/colors.toml");
 #ifdef Q_OS_MACOS
     MacPaths::setNativeAppearance(palette.light);

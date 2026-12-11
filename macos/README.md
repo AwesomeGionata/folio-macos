@@ -1,8 +1,10 @@
 # Folio on macOS
 
-The macOS port uses Folio’s upstream Qt Quick interface, views, keyboard navigation and preview window. Open **Folio.app** directly, or press **⌘ ⇧ F** in Omarchyfy. Omarchyfy’s copy reads the active desktop palette and keeps its preferences, bookmarks, recent files and thumbnails inside the profile. A standalone copy keeps its own settings.
+The macOS port uses Folio’s upstream Qt Quick interface, views, keyboard navigation and preview window. Open **Folio.app** directly, or press **⌘ ⇧ F** in Omarchyfy. Every copy follows the active Omarchyfy palette, including windows already open when the theme changes. The managed app keeps its preferences, bookmarks, recent files and thumbnails inside the profile. Standalone copies keep their own settings.
 
 The app uses Launch Services for Open With, Apple’s Trash, and the mounted volumes under `/Volumes`. Folio can put back files it moved to Trash. macOS owns its application Open and Save panels. Linux disk formatting, image burning, GVfs/SFTP, and the XDG file chooser service are outside the macOS port.
+
+The path bar sits at the top of the window with Help, View and Sort at its right edge. Drag the empty space in the header to move a floating window. Alt + Left and Alt + Right navigate history.
 
 Inside Folio, **Control + L** edits the path. **Control + 1**, **2** and **3** switch among columns, list and grid. Command stays available for Omarchyfy workspace shortcuts.
 

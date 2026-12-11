@@ -7,6 +7,12 @@ import QtQuick.Layouts
 // is shown are at the foot of the sidebar, clear of a titlebar's own.
 Rectangle {
     id: bar
+    property var toolsPane
+    DragHandler {
+        enabled: Qt.platform.os === "osx"
+        target: null
+        onActiveChanged: if (active) bar.Window.window.startSystemMove()
+    }
 
     // Ctrl+L: the path as text to edit. Enter goes there (or connects to a
     // server's address), Escape cancels, Tab completes a folder name.
@@ -325,12 +331,12 @@ Rectangle {
         }
 
         Item {
-            visible: bar.showNav
+            visible: Qt.platform.os !== "osx" && bar.showNav
             implicitWidth: 6
         }
         // Mirrored, back points right.
         Row {
-            visible: bar.showNav
+            visible: Qt.platform.os !== "osx" && bar.showNav
             spacing: 0
             IconButton {
                 objectName: "backButton"
@@ -354,6 +360,12 @@ Rectangle {
                     backend.forward()
                 }
             }
+        }
+
+        Loader {
+            active: Qt.platform.os === "osx" && !!bar.toolsPane
+            visible: active
+            sourceComponent: ViewButtons { pane: bar.toolsPane; inHeader: true }
         }
 
         Item {

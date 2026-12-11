@@ -10,6 +10,8 @@ import "Format.js" as Format
 // app, Space or Escape closes.
 ApplicationWindow {
     id: win
+    Binding { target: win; property: "topPadding"; value: 0; when: Qt.platform.os === "osx" }
+    flags: Qt.platform.os === "osx" ? Qt.Window | Qt.ExpandedClientAreaHint | Qt.NoTitleBarBackgroundHint : Qt.Window
     // Never bigger than the screen it opens on: smaller screens keep a margin
     // all around, the bar included.
     width: Math.min(1100, Math.round(Screen.width * 0.85))

@@ -3,7 +3,10 @@
 #include <QDir>
 #include <QStandardPaths>
 
+class QWindow;
+
 namespace MacPaths {
+void hideTitleBar(QWindow *window);
 void setNativeAppearance(bool light);
 // Keep the managed app's runtime state inside its install. A standalone copy has
 // a separate profile, even when both are installed on the same Mac.

@@ -105,6 +105,9 @@ private:
     bool eventFilter(QObject *watched, QEvent *event) override;
 
     QString m_directory;
+#ifdef Q_OS_MACOS
+    bool m_followDesktopPalette = false;
+#endif
     QHash<QString, QColor> m_colors;
     bool m_light = false;
     QColor m_lighterBackground;

@@ -3,6 +3,7 @@
 #include <QDir>
 #ifdef Q_OS_MACOS
 #include "../macos/paths.h"
+#include <QWindow>
 #include "fileops.h"
 #include <QSettings>
 #endif
@@ -276,6 +277,9 @@ static int preview(QGuiApplication &app) {
     engine.load(QUrl("qrc:/FolioUI/PreviewWindow.qml"));
     if (engine.rootObjects().isEmpty())
         return 1;
+#ifdef Q_OS_MACOS
+    MacPaths::hideTitleBar(qobject_cast<QWindow *>(engine.rootObjects().first()));
+#endif
     return app.exec();
 }
 

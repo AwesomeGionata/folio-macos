@@ -922,6 +922,7 @@ FocusScope {
     // the sidebar is on the right.
     PathBar {
         id: pathBar
+        toolsPane: pane.host && (!pane.host.split || pane.closable) ? pane.host.activePane : null
         x: LayoutMirroring.enabled ? 0 : -pane.barLeft
         width: pane.barLeft + pane.width
         onEditDone: pane.focusView()

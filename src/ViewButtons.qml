@@ -7,6 +7,7 @@ import QtQuick.Controls
 Row {
     id: buttons
 
+    property bool inHeader: false
     required property var pane
     readonly property var host: ApplicationWindow.window
 
@@ -27,7 +28,9 @@ Row {
         // its button instead of above it.
         if (menu.contentItem && menu.contentItem.forceLayout)
             menu.contentItem.forceLayout()
-        menu.popup(button, LayoutMirroring.enabled ? button.width - menu.width : 0, -menu.implicitHeight - 4)
+        const alignRight = inHeader !== LayoutMirroring.enabled
+        menu.popup(button, alignRight ? button.width - menu.width : 0,
+                   inHeader ? button.height + 4 : -menu.implicitHeight - 4)
     }
 
     AbstractButton {

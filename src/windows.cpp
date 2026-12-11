@@ -5,6 +5,9 @@
 #include <QQmlContext>
 #include <QQmlEngine>
 #include <QQuickWindow>
+#ifdef Q_OS_MACOS
+#include "../macos/paths.h"
+#endif
 #include <QUrl>
 #include <utility>
 
@@ -95,6 +98,9 @@ Backend *Windows::open(const QString &folder, const QString &select, QObject *ch
         release(main);
         return nullptr;
     }
+#ifdef Q_OS_MACOS
+    MacPaths::hideTitleBar(window);
+#endif
     if (!parentWindow.isEmpty())
         ForeignParent::attach(window, parentWindow);
     m_windows.prepend({main, {}});

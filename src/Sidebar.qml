@@ -449,7 +449,7 @@ Rectangle {
     // Once there's a pane for them to act on.
     Loader {
         id: viewButtons
-        active: !!sidebar.pane
+        active: Qt.platform.os !== "osx" && !!sidebar.pane
         anchors.horizontalCenter: parent.horizontalCenter
         anchors.bottom: parent.bottom
         anchors.bottomMargin: 12

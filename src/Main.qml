@@ -10,6 +10,8 @@ import QtCore
 // the pane used last.
 ApplicationWindow {
     id: win
+    Binding { target: win; property: "topPadding"; value: 0; when: Qt.platform.os === "osx" }
+    flags: Qt.platform.os === "osx" ? Qt.Window | Qt.ExpandedClientAreaHint | Qt.NoTitleBarBackgroundHint : Qt.Window
     // A file chooser's window is a dialog, the size of GTK's.
     width: chooser ? 875 : 1280
     height: chooser ? 600 : 800

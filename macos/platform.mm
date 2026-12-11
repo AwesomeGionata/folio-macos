@@ -15,8 +15,19 @@
 #include <QSaveFile>
 #include <QStorageInfo>
 #include <QUrl>
+#include <QWindow>
 #include <sys/stat.h>
 #include <unistd.h>
+
+void MacPaths::hideTitleBar(QWindow *window) {
+    if (!window) return;
+    NSView *view = (__bridge NSView *)(void *)window->winId();
+    NSWindow *native = view.window;
+    native.titleVisibility = NSWindowTitleHidden;
+    native.titlebarAppearsTransparent = YES;
+    for (NSNumber *kind in @[@(NSWindowCloseButton), @(NSWindowMiniaturizeButton), @(NSWindowZoomButton)])
+        [native standardWindowButton:(NSWindowButton)kind.integerValue].hidden = YES;
+}
 
 void MacPaths::setNativeAppearance(bool light) {
     NSApp.appearance = [NSAppearance appearanceNamed:light ? NSAppearanceNameAqua : NSAppearanceNameDarkAqua];
